@@ -1000,6 +1000,97 @@ async fn nfc_tags_register_search_list_delete() {
     );
 }
 
+/// ナンバー交換 (同じ CarId で EntryNoCarNo が変わる) の旧ナンバーを、今のナンバーの一連番号から引く
+#[tokio::test]
+async fn plate_history_finds_old_plates_by_current_serial() {
+    let app = app().await;
+    let t = tenant().await;
+    let other = tenant().await;
+    // 交換前 (2 日) → 交換後 (9 日)。登録は交換後を先にして、並びが登録順でなく交付日で決まることを見る
+    upload_json(
+        &app,
+        t,
+        &cert(
+            "200000000002",
+            "CARID000000009",
+            "9",
+            "991231",
+            "品川　１００　あ　１２３４",
+        ),
+    )
+    .await;
+    upload_json(
+        &app,
+        t,
+        &cert(
+            "200000000001",
+            "CARID000000009",
+            "2",
+            "991231",
+            "横浜　１００　あ　５６７８",
+        ),
+    )
+    .await;
+    // 旧ナンバーが同じ番号でも、今が別の番号の車両は出ない
+    upload_json(
+        &app,
+        t,
+        &cert(
+            "200000000003",
+            "CARID000000010",
+            "1",
+            "991231",
+            "品川　１００　あ　１２３４",
+        ),
+    )
+    .await;
+    upload_json(
+        &app,
+        t,
+        &cert(
+            "200000000004",
+            "CARID000000010",
+            "5",
+            "991231",
+            "品川　１００　あ　７７７７",
+        ),
+    )
+    .await;
+    // 別 tenant の同じ番号は見えない
+    upload_json(
+        &app,
+        other,
+        &cert(
+            "200000000005",
+            "CARID000000011",
+            "1",
+            "991231",
+            "品川　１００　あ　１２３４",
+        ),
+    )
+    .await;
+
+    assert_eq!(
+        get_json(&app, t, "/api/car-inspections/plate-history?suffix=1234").await,
+        json!({"vehicles": [{"CarId": "CARID000000009", "history": [
+            {"EntryNoCarNo": "品川　１００　あ　１２３４", "grantdate": "2026-02-09"},
+            {"EntryNoCarNo": "横浜　１００　あ　５６７８", "grantdate": "2026-02-02"}
+        ]}]})
+    );
+    assert_eq!(
+        get_json(&app, t, "/api/car-inspections/plate-history?suffix=5678").await,
+        json!({"vehicles": []})
+    );
+    for bad in ["", "?suffix=", "?suffix=12345", "?suffix=a"] {
+        let uri = format!("/api/car-inspections/plate-history{bad}");
+        assert_eq!(
+            call(&app, "GET", &uri, Some(t), None).await.status,
+            400,
+            "{uri}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn db_failures_are_500_with_fixed_logs() {
     let app = build(broken_client().await);
@@ -1009,6 +1100,11 @@ async fn db_failures_are_500_with_fixed_logs() {
         ("GET", "/api/car-inspections/current".into(), None),
         ("GET", "/api/car-inspections/expired".into(), None),
         ("GET", "/api/car-inspections/by-car/X/history".into(), None),
+        (
+            "GET",
+            "/api/car-inspections/plate-history?suffix=1".into(),
+            None,
+        ),
         (
             "GET",
             "/api/car-inspections/vehicle-categories".into(),
@@ -1048,7 +1144,7 @@ async fn db_failures_are_500_with_fixed_logs() {
             "{method} {uri}"
         );
     }
-    assert_eq!(app.logs().len(), 14);
+    assert_eq!(app.logs().len(), 15);
     assert_logs_clean(&app, &[t.to_string(), id.to_string()]);
     assert!(app.logs().iter().all(|l| l.contains("failed: db (")));
 }

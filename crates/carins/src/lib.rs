@@ -3,6 +3,7 @@
 //! nuxt-trouble・nuxt-vehicle-maintenance・smb の取り込みがそのまま使う)。
 //!
 //! - [`car_inspections`] — 車検証の一覧 (現在・期限の近いもの・車両ごとの履歴)・分類の候補・期限の照合
+//! - [`plate_history`] — ナンバーの一連番号から、車両ごとのナンバーの移り変わり (ETC の引き継ぎの候補。nginx が device JWT で読む)
 //! - [`files`] — 車検証のファイル (登録・一覧・取り出し・R2 に在るかの確かめ)。登録した JSON / PDF は [`parse`] が読む
 //! - [`nfc_tags`] — NFC タグと車検証の紐づけ
 //! - [`maintenance`] — 車両整備 (車両・カテゴリ・整備記録・添付)
@@ -21,6 +22,7 @@ pub mod lookup;
 pub mod maintenance;
 pub mod nfc_tags;
 pub mod parse;
+pub mod plate_history;
 pub mod store;
 
 use std::sync::Arc;
@@ -79,6 +81,7 @@ pub const BODY_LIMIT: usize = 20 * 1024 * 1024;
 pub fn router() -> Router<AppState> {
     let api = Router::new()
         .merge(car_inspections::router())
+        .merge(plate_history::router())
         .merge(files::router())
         .merge(nfc_tags::router())
         .merge(maintenance::router())

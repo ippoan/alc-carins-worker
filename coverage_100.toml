@@ -24,6 +24,10 @@ path = "crates/carins/src/lookup.rs"
 [[files]]
 path = "crates/carins/src/car_inspections.rs"
 
+# ナンバーの一連番号から車両ごとのナンバーの移り変わり (ETC の引き継ぎの候補)
+[[files]]
+path = "crates/carins/src/plate_history.rs"
+
 # 車検証のファイル (登録・一覧・取り出し・確かめ。R2 はモック)
 [[files]]
 path = "crates/carins/src/files.rs"

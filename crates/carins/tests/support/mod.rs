@@ -53,6 +53,7 @@ pub const TABLES: &[&str] = &[
     "maintenance_categories",
     "maintenance_records",
     "maintenance_files",
+    "maintenance_new_vehicles",
 ];
 
 fn migrations_dir() -> std::path::PathBuf {
@@ -446,12 +447,12 @@ pub async fn call_raw(
     if let Some(ct) = content_type {
         b = b.header("content-type", ct);
     }
-    let resp = app
-        .router
-        .clone()
-        .oneshot(b.body(Body::from(body)).unwrap())
-        .await
-        .unwrap();
+    send(app, b.body(Body::from(body)).unwrap()).await
+}
+
+/// 組み立てたリクエストをそのまま打つ (利用者のヘッダなどを付けるとき)
+pub async fn send(app: &App, req: Request<Body>) -> Got {
+    let resp = app.router.clone().oneshot(req).await.unwrap();
     let status = resp.status().as_u16();
     let headers = resp.headers().clone();
     let body = axum::body::to_bytes(resp.into_body(), usize::MAX)

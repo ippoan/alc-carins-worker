@@ -5,7 +5,7 @@
 (nuxt-pwa-carins・alc-app・nuxt-trouble・nuxt-vehicle-maintenance・smb の取り込みがそのまま使う)。
 口は `/api/` の下: `car-inspections/{current,expired,vehicle-categories,by-car/{car_id}/history,lookup}`
 (`crates/carins/src/car_inspections.rs`)・`files`・`files/recent`・`files/{uuid}/download`・`files/verify` (`files.rs`。
-登録した JSON / PDF は `parse.rs` が読む)・`nfc-tags` (`nfc_tags.rs`)・`maintenance/{vehicles,categories,records,files}`
+登録した JSON / PDF は `parse.rs` が読む)・`nfc-tags` (`nfc_tags.rs`)・`maintenance/{vehicles,categories,records,files,new-vehicles}`
 (`maintenance/`)。直下 = Worker (wasm 専用)、`crates/carins/` = 口・SQL。
 
 rust の口のうち呼び手の無い 7 本は移さない: `car-inspection-files/current`・`car-inspections/renew`・`car-inspections/{id}`・
@@ -41,6 +41,6 @@ DB テストは使い捨ての postgres:17 へ。URL が無ければ失敗 (skip
 - DB は `PgClient::tenant_tx` + `query_typed` 系だけ。名前付き prepared statement 禁止。Row を tx の外へ出さない
   (JSON の値は `JsonOut` で包む)。WHERE に tenant_id も明示する。SQL の意味は rust の repo と同じにする。
 - 照合の SQL (`lookup.rs`) は ippoan/alc-measurements-worker にも写しが在る。変えたらそちらも揃える。
-- `coverage_100.toml` の登録を外さない。CI の本数 (lib 12・carins_db 9・maintenance_db 9) はテストを足したら上げる。
+- `coverage_100.toml` の登録を外さない。CI の本数 (lib 18・carins_db 10・maintenance_db 10) はテストを足したら上げる。
 - public repo: ホスト名・tenant UUID・個人情報 (車検証の中身) を書かない。`v*` タグ = 本番 (Tag Release 手動)。
 - kit の rev は直下 `Cargo.toml` の 1 か所 (alc-trouble-worker と同じ rev)。

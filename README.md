@@ -31,6 +31,13 @@
 | `/api/maintenance/records/{id}/files` | GET / POST | 整備記録の添付の一覧と、multipart の 1 つを R2 に置く (201) |
 | `/api/maintenance/files/{id}`[`/download`] | DELETE / GET | 添付の論理削除・本体 |
 
+新しく登録された車両の口は rust に無い:
+
+| path | method | 内容 |
+|---|---|---|
+| `/api/maintenance/new-vehicles` | GET | 2026-10-01 以降に初めて登録された車両 (前の車検証が在る車両・登録年月日の無い車両は入らない) と、受付完了・除外の印 |
+| `/api/maintenance/new-vehicles/{car_id}` | PUT | `{accepted?, excluded?}` の印を付ける・外す (日時と人を残す。204) |
+
 rust の口のうち呼び手の無い 7 本は移さない: `car-inspection-files/current`・`car-inspections/renew`・`car-inspections/{id}`・
 `files/not-attached`・`GET files/{uuid}`・`files/{uuid}/delete`・`files/{uuid}/restore`。
 

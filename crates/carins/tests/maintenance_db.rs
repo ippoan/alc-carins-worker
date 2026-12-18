@@ -1080,6 +1080,109 @@ async fn record_files_r2_failures() {
     );
 }
 
+/// 登録年月日 (令和 8 年 `m` 月 1 日) のある車検証を登録する。交付日も同じ日
+async fn registered(app: &App, t: Uuid, mg_no: &str, car_id: &str, m: &str) {
+    let v = json!({"CertInfo": {
+        "ElectCertMgNo": mg_no, "CarId": car_id, "EntryNoCarNo": "試験 100 あ 1", "CarName": "試験車",
+        "GrantdateE": "令和", "GrantdateY": "8", "GrantdateM": m, "GrantdateD": "1",
+        "ReggrantdateE": "令 和", "ReggrantdateY": "８", "ReggrantdateM": m, "ReggrantdateD": "1"
+    }});
+    let body = json!({"filename": "c.json", "type": "application/json", "content": STANDARD.encode(v.to_string())});
+    ok(app, "POST", "/api/files", t, Some(body), 201).await;
+}
+
+/// 利用者のヘッダを付けて印を書く
+async fn mark_as(app: &App, t: Uuid, car_id: &str, email: &str, body: Value) -> u16 {
+    let req = axum::http::Request::builder()
+        .method("PUT")
+        .uri(format!("{NEW_VEHICLES}/{car_id}"))
+        .header("X-Tenant-ID", t.to_string())
+        .header("X-User-ID", Uuid::new_v4().to_string())
+        .header("X-User-Email", email)
+        .header("X-User-Role", "admin")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    send(app, req).await.status
+}
+
+const NEW_VEHICLES: &str = "/api/maintenance/new-vehicles";
+
+#[tokio::test]
+async fn new_vehicles_list_and_marks() {
+    let app = app().await;
+    let t = tenant().await;
+    let other = tenant().await;
+    registered(&app, t, "300000000001", "NEW-1", "11").await;
+    registered(&app, t, "300000000002", "NEW-2", "12").await;
+    registered(&app, t, "300000000003", "OLD", "9").await;
+    registered(&app, t, "300000000004", "OLD", "10").await;
+    registered(&app, other, "300000000005", "OTHER", "11").await;
+
+    let fresh = json!({
+        "car_id": "NEW-1", "registration_number": "試験 100 あ 1", "car_name": "試験車",
+        "registered_on": "2026-11-01", "accepted_at": null, "accepted_by": null,
+        "excluded_at": null, "excluded_by": null
+    });
+    let list = ok(&app, "GET", NEW_VEHICLES, t, None, 200).await;
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    assert_eq!(list[0]["car_id"], "NEW-2");
+    assert_eq!(list[1], fresh);
+
+    // 受付完了。付けた人と日時が残り、もう一度付けても変わらない
+    let one = || async { ok(&app, "GET", NEW_VEHICLES, t, None, 200).await[1].clone() };
+    let accept = json!({"accepted": true});
+    assert_eq!(
+        mark_as(&app, t, "NEW-1", "a@example.com", accept.clone()).await,
+        204
+    );
+    let accepted = one().await;
+    assert_eq!(accepted["accepted_by"], "a@example.com");
+    assert!(accepted["accepted_at"].is_string());
+    assert!(accepted["excluded_at"].is_null());
+    assert_eq!(
+        mark_as(&app, t, "NEW-1", "b@example.com", accept.clone()).await,
+        204
+    );
+    assert_eq!(one().await, accepted);
+
+    // 除外しても受付完了は残る。外せば除外だけ消える
+    let exclude = json!({"excluded": true});
+    assert_eq!(
+        mark_as(&app, t, "NEW-1", "b@example.com", exclude).await,
+        204
+    );
+    let excluded = one().await;
+    assert_eq!(excluded["accepted_at"], accepted["accepted_at"]);
+    assert_eq!(excluded["accepted_by"], "a@example.com");
+    assert_eq!(excluded["excluded_by"], "b@example.com");
+    assert!(excluded["excluded_at"].is_string());
+    let uri = format!("{NEW_VEHICLES}/NEW-1");
+    ok(&app, "PUT", &uri, t, Some(json!({"excluded": false})), 204).await;
+    assert_eq!(one().await, accepted);
+
+    // 受付完了を外すと元どおり。付け直すと今の人になる (利用者のヘッダが無ければ null)
+    ok(&app, "PUT", &uri, t, Some(json!({"accepted": false})), 204).await;
+    assert_eq!(one().await, fresh);
+    ok(&app, "PUT", &uri, t, Some(accept.clone()), 204).await;
+    let again = one().await;
+    assert!(again["accepted_at"].is_string());
+    assert!(again["accepted_by"].is_null());
+
+    // 印が無い本文は 400。車検証に無い車両と、別の会社の車両は 404
+    assert_eq!(status(&app, "PUT", &uri, t, Some(json!({}))).await, 400);
+    for car_id in ["NONE", "OTHER"] {
+        let uri = format!("{NEW_VEHICLES}/{car_id}");
+        assert_eq!(
+            status(&app, "PUT", &uri, t, Some(accept.clone())).await,
+            404
+        );
+    }
+    let others = ok(&app, "GET", NEW_VEHICLES, other, None, 200).await;
+    assert_eq!(others.as_array().unwrap().len(), 1);
+    assert!(others[0]["accepted_at"].is_null());
+}
+
 #[tokio::test]
 async fn db_failures_are_500_with_fixed_logs() {
     let app = build(broken_client().await);
@@ -1152,6 +1255,12 @@ async fn db_failures_are_500_with_fixed_logs() {
         ("GET", format!("/api/maintenance/records/{id}/files"), None),
         ("GET", format!("/api/maintenance/files/{id}/download"), None),
         ("DELETE", format!("/api/maintenance/files/{id}"), None),
+        ("GET", "/api/maintenance/new-vehicles".into(), None),
+        (
+            "PUT",
+            "/api/maintenance/new-vehicles/a".into(),
+            Some(json!({"accepted": true})),
+        ),
     ];
     let n = calls.len();
     for (method, uri, body) in calls {

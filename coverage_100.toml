@@ -59,3 +59,7 @@ path = "crates/carins/src/maintenance/records.rs"
 # 整備記録の添付 (R2 はモック)
 [[files]]
 path = "crates/carins/src/maintenance/files.rs"
+
+# 新しく登録された車両 (対象の選び方・受付完了と除外の印)
+[[files]]
+path = "crates/carins/src/maintenance/new_vehicles.rs"

@@ -1084,6 +1084,7 @@ async fn record_files_r2_failures() {
 async fn registered(app: &App, t: Uuid, mg_no: &str, car_id: &str, m: &str) {
     let v = json!({"CertInfo": {
         "ElectCertMgNo": mg_no, "CarId": car_id, "EntryNoCarNo": "試験 100 あ 1", "CarName": "試験車",
+        "CarShape": "トラクタ", "Use": "貨物", "PrivateBusiness": "事業用",
         "GrantdateE": "令和", "GrantdateY": "8", "GrantdateM": m, "GrantdateD": "1",
         "ReggrantdateE": "令 和", "ReggrantdateY": "８", "ReggrantdateM": m, "ReggrantdateD": "1"
     }});
@@ -1121,6 +1122,7 @@ async fn new_vehicles_list_and_marks() {
 
     let fresh = json!({
         "car_id": "NEW-1", "registration_number": "試験 100 あ 1", "car_name": "試験車",
+        "car_shape": "トラクタ", "car_use": "貨物", "private_business": "事業用",
         "registered_on": "2026-11-01", "accepted_at": null, "accepted_by": null,
         "excluded_at": null, "excluded_by": null
     });

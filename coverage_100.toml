@@ -60,6 +60,10 @@ path = "crates/carins/src/maintenance/records.rs"
 [[files]]
 path = "crates/carins/src/maintenance/files.rs"
 
+# 平日の判定 (土日と祝日)
+[[files]]
+path = "crates/carins/src/jp_holiday.rs"
+
 # LINE WORKS への送信 (宛先ごとの本文・失敗の語。binding はモック)
 [[files]]
 path = "crates/carins/src/lineworks.rs"

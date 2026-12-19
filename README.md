@@ -43,7 +43,7 @@
 車検証の JSON を取り込むと (`POST /api/files`)、まだ知らせていない新しい車両を通知先の全部へ 1 台 1 通で送る。どこにも届かなければ次の
 取り込みで送り直す。通知先を決める前に取り込んだ車両は送らない。
 
-毎朝 7 時 (日本時間、本番だけ) に、受付完了も除外もしていない車両を同じ通知先へ 1 台 1 通で送る (残りが無ければ送らない)。
+平日 (土日と祝日を除く) の朝 7 時 (日本時間、本番だけ) に、受付完了も除外もしていない車両を同じ通知先へ 1 台 1 通で送る (残りが無ければ送らない)。
 
 rust の口のうち呼び手の無い 7 本は移さない: `car-inspection-files/current`・`car-inspections/renew`・`car-inspections/{id}`・
 `files/not-attached`・`GET files/{uuid}`・`files/{uuid}/delete`・`files/{uuid}/restore`。

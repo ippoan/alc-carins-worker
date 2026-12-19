@@ -57,6 +57,13 @@ bucket_name = "alc-face-photos"
 binding = "ALC_LINEWORKS"
 service = "alc-lineworks"
 
+# 車両の書類の PDF の登録番号は、auth-worker の RPC (AlcRedactEntrypoint) → alc-redact で読む (src/redact.rs)。
+# ID token を作る SA の鍵は auth-worker の 1 か所 (この Worker に配らない)。staging は auth-worker-staging
+[[services]]
+binding = "ALC_REDACT"
+service = "auth-worker"
+entrypoint = "AlcRedactEntrypoint"
+
 # 定時実行 (src/lib.rs の scheduled)。毎日 22:00 UTC = 07:00 日本時間に、受付がまだの新規登録車両を LINE WORKS へ送る
 # (土日と祝日は動いても送らない。判定は crates/carins の jp_holiday)
 # (crates/carins の new_vehicle_notify::DAILY_CRON と揃える)。本番だけ: triggers は env に継承されるので、env.staging /
@@ -107,6 +114,11 @@ bucket_name = "alc-face-photos-staging"
 [[env.staging.services]]
 binding = "ALC_LINEWORKS"
 service = "alc-lineworks-staging"
+
+[[env.staging.services]]
+binding = "ALC_REDACT"
+service = "auth-worker-staging"
+entrypoint = "AlcRedactEntrypoint"
 
 # ローカル (`wrangler dev --env local`) 専用。deploy しない。
 # binding を持たない (binding は env に継承されない) ので、src/db.rs は文字列 DATABASE_URL の段で繋ぐ

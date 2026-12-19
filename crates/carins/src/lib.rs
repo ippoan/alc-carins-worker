@@ -8,6 +8,7 @@
 //! - [`jp_holiday`] — 平日か (土日と祝日を除く。毎朝の通知が使う)
 //! - [`lineworks`] — LINE WORKS への送信 (ippoan/alc-lineworks-worker を呼ぶ)
 //! - [`nfc_tags`] — NFC タグと車検証の紐づけ
+//! - [`redact`] — 車両の書類の PDF から登録番号を読む (auth-worker の RPC を呼ぶ)
 //! - [`maintenance`] — 車両整備 (車両・カテゴリ・整備記録・添付)
 //!
 //! rust に在って移さない口 (呼び手が無い): `car-inspection-files/current`・`car-inspections/renew`・
@@ -27,6 +28,7 @@ pub mod maintenance;
 pub mod nfc_tags;
 pub mod parse;
 pub mod plate_history;
+pub mod redact;
 pub mod store;
 
 use std::sync::Arc;
@@ -53,6 +55,8 @@ pub struct AppState {
     pub maintenance_files: Option<SharedStore>,
     /// alc-lineworks-worker (Service Binding `ALC_LINEWORKS`)。無ければ通知を送らない
     pub lineworks: Option<lineworks::SharedLineworks>,
+    /// PDF の登録番号の読み取り (Service Binding `ALC_REDACT`)。無ければ読まない (書類は未振り分けになる)
+    pub redact: Option<redact::SharedRedact>,
 }
 
 impl AppState {

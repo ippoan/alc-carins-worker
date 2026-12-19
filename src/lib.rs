@@ -13,6 +13,7 @@
 mod db;
 mod lineworks;
 mod r2;
+mod redact;
 mod tcp;
 
 use std::sync::Arc;
@@ -22,6 +23,7 @@ use axum::body::Body;
 use axum::http::{HeaderValue, Response, StatusCode};
 use carins::lineworks::SharedLineworks;
 use carins::maintenance::new_vehicle_notify::{send_daily, DAILY_CRON};
+use carins::redact::SharedRedact;
 use carins::store::SharedStore;
 use carins::{router, AppState, LogSink};
 use futures_util::lock::Mutex;
@@ -33,6 +35,7 @@ use worker::{
 
 use crate::lineworks::LineworksBinding;
 use crate::r2::R2Store;
+use crate::redact::RedactBinding;
 
 /// 車検証のファイルの R2 の binding (wrangler.toml の `[[r2_buckets]]`。本番と staging で別の bucket)。
 /// 無ければファイルの口だけが 503 (ほかの口は動く)
@@ -41,6 +44,8 @@ const CARINS_R2_BINDING: &str = "CARINS_R2";
 const MAINTENANCE_R2_BINDING: &str = "MAINTENANCE_R2";
 /// alc-lineworks-worker の Service Binding。無ければ新しい車両の通知を送らない
 const ALC_LINEWORKS_BINDING: &str = "ALC_LINEWORKS";
+/// auth-worker の `AlcRedactEntrypoint` の Service Binding。無ければ書類の登録番号を読まない
+const ALC_REDACT_BINDING: &str = "ALC_REDACT";
 
 fn store(env: &Env, binding: &str) -> Option<SharedStore> {
     env.bucket(binding)
@@ -62,6 +67,10 @@ fn app_state(env: &Env, pg: PgClient) -> AppState {
             .service(ALC_LINEWORKS_BINDING)
             .ok()
             .map(|f| Arc::new(LineworksBinding::new(f)) as SharedLineworks),
+        redact: env
+            .service(ALC_REDACT_BINDING)
+            .ok()
+            .map(|f| Arc::new(RedactBinding::new(f)) as SharedRedact),
     }
 }
 

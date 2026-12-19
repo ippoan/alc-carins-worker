@@ -11,7 +11,7 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use alc_worker_db::PgClient;
@@ -19,6 +19,7 @@ use axum::body::Body;
 use axum::http::{HeaderMap, Request};
 use axum::Router;
 use carins::lineworks::{Lineworks, SharedLineworks, Unreachable};
+use carins::redact::{Redact, SharedRedact};
 use carins::store::{FileStore, SharedStore, StoreError};
 use carins::{router, AppState};
 use futures_util::future::BoxFuture;
@@ -55,6 +56,7 @@ pub const TABLES: &[&str] = &[
     "maintenance_records",
     "maintenance_files",
     "maintenance_new_vehicles",
+    "maintenance_new_vehicle_documents",
     "maintenance_new_vehicle_notify",
     "maintenance_new_vehicle_notify_targets",
     "dtakologs",
@@ -298,6 +300,8 @@ pub struct App {
     pub maintenance: Arc<MockStore>,
     /// alc-lineworks-worker (`ALC_LINEWORKS`) の代わり
     pub lineworks: Arc<MockLineworks>,
+    /// auth-worker の読み取りの RPC (`ALC_REDACT`) の代わり
+    pub redact: Arc<MockRedact>,
     pub state: AppState,
 }
 
@@ -398,6 +402,38 @@ impl Lineworks for MockLineworks {
     }
 }
 
+/// 登録番号の読み取りの代わり。`reply` を返し、呼ばれた回数を数える
+pub struct MockRedact {
+    pub reply: StdMutex<Result<(u16, String), Unreachable>>,
+    pub calls: AtomicUsize,
+    /// 在れば、全員がここに来るまで返さない
+    pub gate: StdMutex<Option<Arc<tokio::sync::Barrier>>>,
+}
+
+impl MockRedact {
+    pub fn reads(&self, numbers: &[&str]) {
+        let body = serde_json::json!({ "vehicle_numbers": numbers }).to_string();
+        *self.reply.lock().unwrap() = Ok((200, body));
+    }
+}
+
+impl Redact for MockRedact {
+    fn extract_vehicle_document(
+        &self,
+        _pdf: Vec<u8>,
+    ) -> BoxFuture<'_, Result<(u16, Vec<u8>), Unreachable>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let reply = self.reply.lock().unwrap().clone();
+        let gate = self.gate.lock().unwrap().clone();
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                gate.wait().await;
+            }
+            reply.map(|(status, body)| (status, body.into_bytes()))
+        })
+    }
+}
+
 /// worker の src/lib.rs と同じ組み立て (R2 はモック)
 pub fn build(pg: PgClient) -> App {
     build_with(pg, true, true)
@@ -414,12 +450,18 @@ pub fn build_with(pg: PgClient, carins: bool, maintenance: bool) -> App {
         reply: StdMutex::new(Ok(200)),
         fail_channels: AtomicBool::new(false),
     });
+    let redact = Arc::new(MockRedact {
+        reply: StdMutex::new(Err(Unreachable("rpc"))),
+        calls: AtomicUsize::new(0),
+        gate: StdMutex::new(None),
+    });
     let state = AppState {
         pg: Arc::new(Mutex::new(pg)),
         log: Arc::new(move |m: &str| sink.lock().unwrap().push(m.to_owned())),
         carins_files: carins.then(|| carins_store.clone() as SharedStore),
         maintenance_files: maintenance.then(|| maintenance_store.clone() as SharedStore),
         lineworks: Some(lineworks.clone() as SharedLineworks),
+        redact: Some(redact.clone() as SharedRedact),
     };
     App {
         router: router().with_state(state.clone()),
@@ -427,6 +469,7 @@ pub fn build_with(pg: PgClient, carins: bool, maintenance: bool) -> App {
         carins: carins_store,
         maintenance: maintenance_store,
         lineworks,
+        redact,
         state,
     }
 }

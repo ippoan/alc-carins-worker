@@ -1,13 +1,14 @@
-//! 新しく登録された車両の一覧と、手続きの印 (受付完了・除外)。rust には無い口。nuxt-vehicle-maintenance が呼ぶ。
+//! 新しく登録された車両の一覧と、手続きの印 (受付完了・除外・終了)。rust には無い口。nuxt-vehicle-maintenance が呼ぶ。
 //!
 //! - `GET /maintenance/new-vehicles` — 登録年月日が [`since`] 以降で、それより前の車検証が無い車両を、登録年月日の
 //!   新しい順に全部。印 (`maintenance_new_vehicles`) を付けて返す。除外した車両も返す (画面が分ける)
-//! - `PUT /maintenance/new-vehicles/{car_id}` — `{accepted?, excluded?}` の印を付ける (`true`) / 外す (`false`)。
+//! - `PUT /maintenance/new-vehicles/{car_id}` — `{accepted?, excluded?, finished?}` の印を付ける (`true`) / 外す (`false`)。
 //!   送らなかった印は変えない。204。車検証に無い車両は 404、どちらも無ければ 400
 //!
 //! 一覧には、デジタコの最終更新も付ける (dtako-scraper-relay が取り込む車両の現在地のログ `dtakologs` から。書くのは
 //! ippoan/alc-dtako-worker)。登録番号で突き合わせるので、同じ番号の車両がデジタコに無ければ `dtako_registered` が false。
 //!
+//! 終了 = 記入済みの書類を取り込んで手続きを終えた印 (付けるのは主に [`crate::maintenance::new_vehicle_documents`])。
 //! 受付完了 = 書類がそろった印。付けた日時と、付けた人 (auth-worker が渡すメール。無ければ null) を残す。
 //! 付いている印をもう一度付けても最初の日時のまま。外すと日時も消え、付け直すと新しい日時になる。
 //!
@@ -18,7 +19,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use alc_core_wasm::{AuthUser, TenantId};
-use alc_worker_db::{PgClient, TxOutput};
+use alc_worker_db::{PgClient, TenantTx, TxOutput};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{get, put};
@@ -46,7 +47,8 @@ pub mod sql {
             nv.accepted_at, nv.accepted_by, nv.excluded_at, nv.excluded_by,
             ci."CarShape", ci."Use", ci."PrivateBusiness",
             ci.created_at, nv.notified_at IS NOT NULL,
-            ci."OwnernameLowLevelChar", ci."UsernameLowLevelChar"
+            ci."OwnernameLowLevelChar", ci."UsernameLowLevelChar",
+            nv.finished_at, nv.finished_by
         FROM alc_api.car_inspection ci
         LEFT JOIN alc_api.maintenance_new_vehicles nv
           ON nv.tenant_id = ci.tenant_id AND nv.car_id = ci."CarId"
@@ -57,12 +59,13 @@ pub mod sql {
     pub const DTAKO_LAST: &str = "SELECT vehicle_name, max(data_date_time) \
          FROM alc_api.dtakologs WHERE tenant_id = $1 GROUP BY vehicle_name";
 
-    /// `$3` = 受付完了、`$4` = 除外 (NULL は変えない)、`$5` = 付けた人。車検証に無い車両なら 0 行
+    /// `$3` = 受付完了、`$4` = 除外 (NULL は変えない)、`$5` = 付けた人、`$6` = 終了。車検証に無い車両なら 0 行
     pub const MARK: &str = r#"INSERT INTO alc_api.maintenance_new_vehicles AS nv
-            (tenant_id, car_id, accepted_at, accepted_by, excluded_at, excluded_by)
+            (tenant_id, car_id, accepted_at, accepted_by, excluded_at, excluded_by, finished_at, finished_by)
         SELECT $1, $2,
             CASE WHEN $3 THEN now() END, CASE WHEN $3 THEN $5 END,
-            CASE WHEN $4 THEN now() END, CASE WHEN $4 THEN $5 END
+            CASE WHEN $4 THEN now() END, CASE WHEN $4 THEN $5 END,
+            CASE WHEN $6 THEN now() END, CASE WHEN $6 THEN $5 END
         WHERE EXISTS (SELECT 1 FROM alc_api.car_inspection WHERE tenant_id = $1 AND "CarId" = $2)
         ON CONFLICT (tenant_id, car_id) DO UPDATE SET
             accepted_at = CASE WHEN $3 IS NULL OR ($3 AND nv.accepted_at IS NOT NULL)
@@ -72,7 +75,11 @@ pub mod sql {
             excluded_at = CASE WHEN $4 IS NULL OR ($4 AND nv.excluded_at IS NOT NULL)
                 THEN nv.excluded_at ELSE EXCLUDED.excluded_at END,
             excluded_by = CASE WHEN $4 IS NULL OR ($4 AND nv.excluded_at IS NOT NULL)
-                THEN nv.excluded_by ELSE EXCLUDED.excluded_by END"#;
+                THEN nv.excluded_by ELSE EXCLUDED.excluded_by END,
+            finished_at = CASE WHEN $6 IS NULL OR ($6 AND nv.finished_at IS NOT NULL)
+                THEN nv.finished_at ELSE EXCLUDED.finished_at END,
+            finished_by = CASE WHEN $6 IS NULL OR ($6 AND nv.finished_at IS NOT NULL)
+                THEN nv.finished_by ELSE EXCLUDED.finished_by END"#;
 }
 
 /// 車両 1 台。登録番号・車名・形状などは、交付日の最も新しい車検証のもの
@@ -96,6 +103,8 @@ pub struct NewVehicle {
     pub accepted_by: Option<String>,
     pub excluded_at: Option<DateTime<Utc>>,
     pub excluded_by: Option<String>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub finished_by: Option<String>,
 }
 
 /// 一覧の 1 行
@@ -219,6 +228,8 @@ pub async fn certificates(pg: &mut PgClient, tenant_id: Uuid) -> Result<Vec<Cert
                         accepted_by: r.get(12),
                         excluded_at: r.get(13),
                         excluded_by: r.get(14),
+                        finished_at: r.get(22),
+                        finished_by: r.get(23),
                     },
                 })
                 .collect())
@@ -251,6 +262,7 @@ pub async fn list(pg: &mut PgClient, tenant_id: Uuid) -> Result<Vec<ListItem>, E
 pub struct MarkRequest {
     pub accepted: Option<bool>,
     pub excluded: Option<bool>,
+    pub finished: Option<bool>,
 }
 
 /// 印を書く。車検証に無い車両なら false
@@ -262,23 +274,33 @@ pub async fn mark(
     by: Option<String>,
 ) -> Result<bool, Error> {
     pg.tenant_tx(tenant_id, move |tx| {
-        Box::pin(async move {
-            let n = tx
-                .execute_typed(
-                    sql::MARK,
-                    &[
-                        (&tenant_id, Type::UUID),
-                        (&car_id, Type::TEXT),
-                        (&req.accepted, Type::BOOL),
-                        (&req.excluded, Type::BOOL),
-                        (&by, Type::TEXT),
-                    ],
-                )
-                .await?;
-            Ok(n > 0)
-        })
+        Box::pin(async move { mark_in(tx, tenant_id, &car_id, req, &by).await })
     })
     .await
+}
+
+/// [`mark`] を、呼び手の transaction の中で
+pub(super) async fn mark_in(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    car_id: &String,
+    req: MarkRequest,
+    by: &Option<String>,
+) -> Result<bool, Error> {
+    let n = tx
+        .execute_typed(
+            sql::MARK,
+            &[
+                (&tenant_id, Type::UUID),
+                (car_id, Type::TEXT),
+                (&req.accepted, Type::BOOL),
+                (&req.excluded, Type::BOOL),
+                (by, Type::TEXT),
+                (&req.finished, Type::BOOL),
+            ],
+        )
+        .await?;
+    Ok(n > 0)
 }
 
 pub fn router() -> Router<AppState> {
@@ -305,7 +327,7 @@ async fn mark_handler(
     Path(car_id): Path<String>,
     Json(req): Json<MarkRequest>,
 ) -> Result<StatusCode, StatusCode> {
-    if req.accepted.is_none() && req.excluded.is_none() {
+    if req.accepted.is_none() && req.excluded.is_none() && req.finished.is_none() {
         return Err(StatusCode::BAD_REQUEST);
     }
     let by = user.map(|Extension(u)| u.email);
@@ -352,6 +374,8 @@ mod tests {
                 accepted_by: None,
                 excluded_at: None,
                 excluded_by: None,
+                finished_at: None,
+                finished_by: None,
             },
         }
     }

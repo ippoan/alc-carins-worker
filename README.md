@@ -38,9 +38,12 @@
 | `/api/maintenance/new-vehicles` | GET | 2026-10-01 以降に初めて登録された車両 (前の車検証が在る車両・登録年月日の無い車両は入らない) と、受付完了・除外の印・デジタコの最終更新 (`dtakologs` を登録番号で突き合わせる) |
 | `/api/maintenance/new-vehicles/{car_id}` | PUT | `{accepted?, excluded?}` の印を付ける・外す (日時と人を残す。204) |
 | `/api/maintenance/new-vehicle-notify` | GET / PUT | LINE WORKS の通知先 (トークルームと個人。複数可。PUT は全部を置き換える。admin だけ、204) と選択肢 |
+| `/api/maintenance/new-vehicle-notify/test` | POST | 本文は PUT と同じ。保存せずに、毎朝と同じ中身をその宛先へいま送る (admin だけ。200 `{sent, failed}`) |
 
 車検証の JSON を取り込むと (`POST /api/files`)、まだ知らせていない新しい車両を通知先の全部へ 1 台 1 通で送る。どこにも届かなければ次の
 取り込みで送り直す。通知先を決める前に取り込んだ車両は送らない。
+
+毎朝 7 時 (日本時間、本番だけ) に、受付完了も除外もしていない車両を同じ通知先へ 1 台 1 通で送る (残りが無ければ送らない)。
 
 rust の口のうち呼び手の無い 7 本は移さない: `car-inspection-files/current`・`car-inspections/renew`・`car-inspections/{id}`・
 `files/not-attached`・`GET files/{uuid}`・`files/{uuid}/delete`・`files/{uuid}/restore`。

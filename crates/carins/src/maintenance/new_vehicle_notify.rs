@@ -5,7 +5,14 @@
 //! - `PUT /maintenance/new-vehicle-notify` — `{lineworks_channel_ids, notify_recipient_ids}` (全部を置き換える)。
 //!   どちらも空なら送らない。204。**管理者だけ** (403)。自分の会社に無い・使えない宛先が 1 つでもあれば 400 で何も変えない
 //!
-//! 送るのは車検証の JSON を取り込んだ直後 ([`notify_new`]。`POST /files` から)。対象は、一覧に出る車両のうち、
+//! もう 1 つ、毎朝 7 時 (日本時間、[`DAILY_CRON`]) に、受付完了も除外もしていない車両を同じ通知先へ 1 台 1 通で送る
+//! ([`send_daily`])。残りが無い会社・通知先の無い会社には送らない。`notify_from` は見ない (残っているものを全部出す)。
+//! 送れなくても送り直さない (次の朝に出る)。
+//!
+//! - `POST /maintenance/new-vehicle-notify/test` — 本文は PUT と同じ。保存せずに、その宛先へ毎朝と同じ中身をいま送る
+//!   (残りが無ければ、無いことを知らせる 1 通)。200 `{sent, failed}` (通数)。管理者だけ・使えない宛先は 400
+//!
+//! 登録の知らせは、車検証の JSON を取り込んだ直後 ([`notify_new`]。`POST /files` から)。対象は、一覧に出る車両のうち、
 //! まだ知らせておらず、除外しておらず、最初の車検証を通知先を決めた後に取り込んだもの。
 //!
 //! - 先に `notified_at` を付け、付けられた 1 人だけが送る (同時に取り込んでも 2 通にならない)。送れなければ外し、
@@ -18,10 +25,10 @@
 use std::collections::{BTreeSet, HashMap};
 
 use alc_core_wasm::{AuthUser, TenantId};
-use alc_worker_db::{PgClient, TxOutput};
+use alc_worker_db::{PgClient, TenantTx, TxOutput};
 use axum::extract::State;
 use axum::http::StatusCode;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
@@ -29,9 +36,10 @@ use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::Error;
 use uuid::Uuid;
 
-use crate::lineworks::{send, Target};
+use crate::lineworks::{send, SharedLineworks, Target};
 use crate::maintenance::new_vehicles::{
-    certificates, new_vehicles, since, Certificate, NewVehicle,
+    certificates, dtako_last, list, new_vehicles, plate_key, since, with_dtako, Certificate,
+    ListItem, NewVehicle,
 };
 use crate::AppState;
 
@@ -39,11 +47,15 @@ use crate::AppState;
 const PAGE_URL: &str = "https://maintenance.ippoan.org/new-vehicles";
 
 pub mod sql {
+    /// 会社の全部 (tenants は RLS の無い表)
+    pub const TENANTS: &str = "SELECT id FROM alc_api.tenants ORDER BY id";
+
+    /// トークルームが先、個人が後 (NULL は最後に並ぶ)
     pub const TARGETS: &str =
         "SELECT t.lineworks_channel_id, t.notify_recipient_id, n.notify_from \
          FROM alc_api.maintenance_new_vehicle_notify_targets t \
          JOIN alc_api.maintenance_new_vehicle_notify n ON n.tenant_id = t.tenant_id \
-         WHERE t.tenant_id = $1 ORDER BY t.id";
+         WHERE t.tenant_id = $1 ORDER BY t.lineworks_channel_id, t.notify_recipient_id";
 
     /// Bot が今いるトークルーム。名前が無ければ LINE WORKS 側の id
     pub const CHANNELS: &str = "SELECT id, COALESCE(NULLIF(btrim(title), ''), channel_id) \
@@ -136,6 +148,15 @@ async fn targets(pg: &mut PgClient, tenant_id: Uuid) -> Result<Vec<NotifyTarget>
     .await
 }
 
+impl NotifyRequest {
+    fn into_ids(self) -> (Vec<Uuid>, Vec<Uuid>) {
+        (
+            self.lineworks_channel_ids.into_iter().collect(),
+            self.notify_recipient_ids.into_iter().collect(),
+        )
+    }
+}
+
 async fn choices(
     pg: &mut PgClient,
     tenant_id: Uuid,
@@ -172,24 +193,33 @@ async fn read(pg: &mut PgClient, tenant_id: Uuid) -> Result<NotifyResponse, Erro
     Ok(out)
 }
 
+/// 宛先が全部、今の選択肢に在るか
+async fn all_valid(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    channels: &Vec<Uuid>,
+    recipients: &Vec<Uuid>,
+) -> Result<bool, Error> {
+    let valid: i64 = tx
+        .query_typed_one(
+            sql::COUNT_VALID,
+            &[
+                (&tenant_id, Type::UUID),
+                (channels, Type::UUID_ARRAY),
+                (recipients, Type::UUID_ARRAY),
+            ],
+        )
+        .await?
+        .get(0);
+    Ok(valid == (channels.len() + recipients.len()) as i64)
+}
+
 /// 使えない宛先が混ざっていれば何も変えずに false
 async fn save(pg: &mut PgClient, tenant_id: Uuid, req: NotifyRequest) -> Result<bool, Error> {
-    let channels: Vec<Uuid> = req.lineworks_channel_ids.into_iter().collect();
-    let recipients: Vec<Uuid> = req.notify_recipient_ids.into_iter().collect();
+    let (channels, recipients) = req.into_ids();
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
-            let valid: i64 = tx
-                .query_typed_one(
-                    sql::COUNT_VALID,
-                    &[
-                        (&tenant_id, Type::UUID),
-                        (&channels, Type::UUID_ARRAY),
-                        (&recipients, Type::UUID_ARRAY),
-                    ],
-                )
-                .await?
-                .get(0);
-            if valid != (channels.len() + recipients.len()) as i64 {
+            if !all_valid(tx, tenant_id, &channels, &recipients).await? {
                 return Ok(false);
             }
             let tenant = [(&tenant_id as &(dyn ToSql + Sync), Type::UUID)];
@@ -245,13 +275,32 @@ pub fn unnotified(
     out
 }
 
-pub fn message(v: &NewVehicle) -> String {
+/// 車両 1 台の本文。LINE WORKS のテキストは表を描けないので、項目の幅を全角の空白でそろえて表の形にする
+pub fn message(heading: &str, item: &ListItem) -> String {
+    let v = &item.vehicle;
     let registered = v.registered_on.map(|d| d.to_string()).unwrap_or_default();
-    format!(
-        "新しい車両が登録されました。\n登録番号: {}\n車体の形状: {}\n車名: {}\n登録年月日: {registered}\n\n\
-         書類がそろったら「受付完了」を押してください。\n{PAGE_URL}",
-        v.registration_number, v.car_shape, v.car_name
-    )
+    let dtako = match &item.dtako_last_at {
+        // RFC 3339 の分まで
+        Some(at) => at.chars().take(16).collect::<String>().replace('T', " "),
+        None if item.dtako_registered => "登録済み (受信なし)".to_owned(),
+        None => "未登録".to_owned(),
+    };
+    let rows = [
+        ("登録番号", plate_key(&v.registration_number)),
+        ("登録年月日", registered),
+        ("車体の形状", v.car_shape.clone()),
+        ("用途", v.car_use.clone()),
+        ("区分", v.private_business.clone()),
+        ("車名", v.car_name.clone()),
+        ("使用者", v.user_name.clone()),
+        ("所有者", v.owner_name.clone()),
+        ("デジタコ", dtako),
+    ];
+    let mut text = format!("【{heading}】\n");
+    for (label, value) in rows {
+        text.push_str(&format!("{label:　<5}：{value}\n"));
+    }
+    text + PAGE_URL
 }
 
 /// 車検証の JSON を取り込んだ後に呼ぶ。失敗はログに出すだけ
@@ -269,10 +318,14 @@ async fn notify_all(state: &AppState, pg: &mut PgClient, tenant_id: Uuid) -> Res
     let Some(from) = targets.first().map(|t| t.notify_from) else {
         return Ok(());
     };
-    let certs = certificates(pg, tenant_id).await?;
-    for v in unnotified(certs, since(), from) {
-        if mark(pg, tenant_id, v.car_id.clone(), sql::CLAIM).await? {
-            let text = message(&v);
+    let new = unnotified(certificates(pg, tenant_id).await?, since(), from);
+    if new.is_empty() {
+        return Ok(());
+    }
+    for item in with_dtako(new, dtako_last(pg, tenant_id).await?) {
+        let car_id = item.vehicle.car_id.clone();
+        if mark(pg, tenant_id, car_id.clone(), sql::CLAIM).await? {
+            let text = message("新しい車両が登録されました", &item);
             let mut reached = false;
             for t in &targets {
                 match send(lw, t.target, &text).await {
@@ -283,7 +336,7 @@ async fn notify_all(state: &AppState, pg: &mut PgClient, tenant_id: Uuid) -> Res
                 }
             }
             if !reached {
-                mark(pg, tenant_id, v.car_id, sql::RELEASE).await?;
+                mark(pg, tenant_id, car_id, sql::RELEASE).await?;
                 break;
             }
         }
@@ -291,11 +344,118 @@ async fn notify_all(state: &AppState, pg: &mut PgClient, tenant_id: Uuid) -> Res
     Ok(())
 }
 
+/// 毎朝の一覧の定時実行 (22:00 UTC = 07:00 日本時間)。wrangler.toml の `[triggers]` と揃える
+pub const DAILY_CRON: &str = "0 22 * * *";
+
+/// 1 回に送る台数の上限 (1 台 1 通)。超えた分は台数だけの 1 通にする
+const PENDING_MAX: usize = 20;
+
+/// 受付完了も除外もしていない車両の本文 (1 台 1 通)
+pub fn pending_messages(heading: &str, items: &[ListItem]) -> Vec<String> {
+    let pending: Vec<&ListItem> = items
+        .iter()
+        .filter(|i| i.vehicle.accepted_at.is_none() && i.vehicle.excluded_at.is_none())
+        .collect();
+    let total = pending.len();
+    let mut out: Vec<String> = pending
+        .iter()
+        .take(PENDING_MAX)
+        .enumerate()
+        .map(|(n, i)| message(&format!("{heading} {}/{total}", n + 1), i))
+        .collect();
+    if total > PENDING_MAX {
+        out.push(format!(
+            "【{heading}】\nほかに {} 台あります。\n{PAGE_URL}",
+            total - PENDING_MAX
+        ));
+    }
+    out
+}
+
+/// 送った通数
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Counts {
+    pub sent: usize,
+    pub failed: usize,
+}
+
+/// 全部の宛先へ全部の本文を送る。失敗はログに出して続ける
+async fn send_all(
+    state: &AppState,
+    lw: &SharedLineworks,
+    targets: &[Target],
+    texts: &[String],
+    counts: &mut Counts,
+) {
+    for target in targets {
+        for text in texts {
+            match send(lw, *target, text).await {
+                Ok(()) => counts.sent += 1,
+                Err(why) => {
+                    counts.failed += 1;
+                    (state.log)(&format!(
+                        "carins: new-vehicle pending failed: lineworks ({why})"
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// 毎朝の分を会社ごとに送る。1 社・1 宛先の失敗でほかを止めない (DB の失敗は 1 社で 1 と数える)
+pub async fn send_daily(state: &AppState) -> Counts {
+    let mut counts = Counts::default();
+    let Some(lw) = &state.lineworks else {
+        return counts;
+    };
+    let mut pg = state.pg.lock().await;
+    let tenants = tenant_ids(&mut pg).await.unwrap_or_else(|e| {
+        state.db_fail("new-vehicle daily tenants", &e);
+        Vec::new()
+    });
+    for tenant_id in tenants {
+        match daily(&mut pg, tenant_id).await {
+            Ok((targets, texts)) => send_all(state, lw, &targets, &texts, &mut counts).await,
+            Err(e) => {
+                state.db_fail("new-vehicle daily", &e);
+                counts.failed += 1;
+            }
+        }
+    }
+    counts
+}
+
+async fn tenant_ids(pg: &mut PgClient) -> Result<Vec<Uuid>, Error> {
+    pg.tenant_tx(Uuid::nil(), move |tx| {
+        Box::pin(async move {
+            let rows = tx.query_typed(sql::TENANTS, &[]).await?;
+            Ok(rows.iter().map(|r| r.get(0)).collect())
+        })
+    })
+    .await
+}
+
+/// 宛先と本文。通知先が無ければ車両は読まない
+async fn daily(pg: &mut PgClient, tenant_id: Uuid) -> Result<(Vec<Target>, Vec<String>), Error> {
+    let targets: Vec<Target> = targets(pg, tenant_id)
+        .await?
+        .iter()
+        .map(|t| t.target)
+        .collect();
+    if targets.is_empty() {
+        return Ok((targets, Vec::new()));
+    }
+    let texts = pending_messages("受付がまだの車両", &list(pg, tenant_id).await?);
+    Ok((targets, texts))
+}
+
 pub fn router() -> Router<AppState> {
-    Router::new().route(
-        "/maintenance/new-vehicle-notify",
-        get(get_handler).put(put_handler),
-    )
+    Router::new()
+        .route(
+            "/maintenance/new-vehicle-notify",
+            get(get_handler).put(put_handler),
+        )
+        .route("/maintenance/new-vehicle-notify/test", post(test_handler))
 }
 
 async fn get_handler(
@@ -309,15 +469,71 @@ async fn get_handler(
         .map_err(|e| state.db_fail("new-vehicle notify get", &e))
 }
 
+/// 車両の情報の送り先を決める口は管理者だけ
+fn require_admin(user: Option<Extension<AuthUser>>) -> Result<(), StatusCode> {
+    match user {
+        Some(Extension(u)) if u.role == "admin" => Ok(()),
+        _ => Err(StatusCode::FORBIDDEN),
+    }
+}
+
+/// テストの本文。使えない宛先が混ざっていれば None
+async fn test_texts(
+    pg: &mut PgClient,
+    tenant_id: Uuid,
+    channels: Vec<Uuid>,
+    recipients: Vec<Uuid>,
+) -> Result<Option<Vec<String>>, Error> {
+    let valid = pg
+        .tenant_tx(tenant_id, move |tx| {
+            Box::pin(async move { all_valid(tx, tenant_id, &channels, &recipients).await })
+        })
+        .await?;
+    if !valid {
+        return Ok(None);
+    }
+    let mut texts = pending_messages("テスト：受付がまだの車両", &list(pg, tenant_id).await?);
+    if texts.is_empty() {
+        texts.push(format!(
+            "【テスト】\n受付がまだの車両はありません。\n{PAGE_URL}"
+        ));
+    }
+    Ok(Some(texts))
+}
+
+async fn test_handler(
+    State(state): State<AppState>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+    user: Option<Extension<AuthUser>>,
+    Json(req): Json<NotifyRequest>,
+) -> Result<Json<Counts>, StatusCode> {
+    require_admin(user)?;
+    let lw = state
+        .lineworks
+        .as_ref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let (channels, recipients) = req.into_ids();
+    let targets: Vec<Target> = (channels.iter().copied().map(Target::Channel))
+        .chain(recipients.iter().copied().map(Target::Recipient))
+        .collect();
+    let texts = {
+        let mut pg = state.pg.lock().await;
+        test_texts(&mut pg, tenant_id, channels, recipients).await
+    }
+    .map_err(|e| state.db_fail("new-vehicle notify test", &e))?
+    .ok_or(StatusCode::BAD_REQUEST)?;
+    let mut counts = Counts::default();
+    send_all(&state, lw, &targets, &texts, &mut counts).await;
+    Ok(Json(counts))
+}
+
 async fn put_handler(
     State(state): State<AppState>,
     Extension(TenantId(tenant_id)): Extension<TenantId>,
     user: Option<Extension<AuthUser>>,
     Json(req): Json<NotifyRequest>,
 ) -> Result<StatusCode, StatusCode> {
-    if user.is_none_or(|Extension(u)| u.role != "admin") {
-        return Err(StatusCode::FORBIDDEN);
-    }
+    require_admin(user)?;
     let mut pg = state.pg.lock().await;
     let saved = save(&mut pg, tenant_id, req)
         .await
@@ -373,5 +589,61 @@ mod tests {
         );
         let ids: Vec<_> = got.iter().map(|v| v.car_id.as_str()).collect();
         assert_eq!(ids, ["earlier", "later"]);
+    }
+
+    #[test]
+    fn pending_vehicles_get_one_table_each() {
+        let item =
+            |no: &str, accepted: bool, excluded: bool, dtako: Option<Option<&str>>| ListItem {
+                vehicle: NewVehicle {
+                    car_id: no.into(),
+                    registration_number: format!("試験　１００　か　{no}"),
+                    car_name: "試験車".into(),
+                    car_shape: "トラクタ".into(),
+                    car_use: "貨物".into(),
+                    private_business: "事業用".into(),
+                    owner_name: "試験リース".into(),
+                    user_name: "試験運輸".into(),
+                    registered_on: NaiveDate::from_ymd_opt(2026, 11, 1),
+                    accepted_at: accepted.then_some(DateTime::UNIX_EPOCH),
+                    accepted_by: None,
+                    excluded_at: excluded.then_some(DateTime::UNIX_EPOCH),
+                    excluded_by: None,
+                },
+                dtako_registered: dtako.is_some(),
+                dtako_last_at: dtako.flatten().map(str::to_owned),
+            };
+        let got = pending_messages(
+            "見出し",
+            &[
+                item("１", true, false, None),
+                item("２", false, true, None),
+                item("３", false, false, Some(Some("2026-12-18T15:37:00+09:00"))),
+                item("４", false, false, Some(None)),
+                item("５", false, false, None),
+            ],
+        );
+        assert_eq!(got.len(), 3);
+        assert_eq!(
+            got[0],
+            "【見出し 1/3】\n\
+             登録番号　：試験100か3\n\
+             登録年月日：2026-11-01\n\
+             車体の形状：トラクタ\n\
+             用途　　　：貨物\n\
+             区分　　　：事業用\n\
+             車名　　　：試験車\n\
+             使用者　　：試験運輸\n\
+             所有者　　：試験リース\n\
+             デジタコ　：2026-12-18 15:37\n\
+             https://maintenance.ippoan.org/new-vehicles"
+        );
+        assert!(got[1].contains("デジタコ　：登録済み (受信なし)\n"));
+        assert!(got[2].contains("デジタコ　：未登録\n"));
+
+        let many: Vec<_> = (0..25).map(|_| item("６", false, false, None)).collect();
+        let got = pending_messages("見出し", &many);
+        assert_eq!(got.len(), PENDING_MAX + 1);
+        assert!(got[PENDING_MAX].contains("ほかに 5 台あります。"));
     }
 }

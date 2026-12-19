@@ -227,7 +227,10 @@ pub async fn certificates(pg: &mut PgClient, tenant_id: Uuid) -> Result<Vec<Cert
     .await
 }
 
-async fn dtako_last(pg: &mut PgClient, tenant_id: Uuid) -> Result<Vec<(String, String)>, Error> {
+pub async fn dtako_last(
+    pg: &mut PgClient,
+    tenant_id: Uuid,
+) -> Result<Vec<(String, String)>, Error> {
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
             let rows = tx
@@ -239,7 +242,7 @@ async fn dtako_last(pg: &mut PgClient, tenant_id: Uuid) -> Result<Vec<(String, S
     .await
 }
 
-async fn list(pg: &mut PgClient, tenant_id: Uuid) -> Result<Vec<ListItem>, Error> {
+pub async fn list(pg: &mut PgClient, tenant_id: Uuid) -> Result<Vec<ListItem>, Error> {
     let vehicles = new_vehicles(certificates(pg, tenant_id).await?, since());
     Ok(with_dtako(vehicles, dtako_last(pg, tenant_id).await?))
 }

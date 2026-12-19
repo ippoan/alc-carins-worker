@@ -37,11 +37,11 @@ DB テストは使い捨ての postgres:17 へ。URL が無ければ失敗 (skip
   Content-Disposition は rust と違い ASCII だけ (`store::content_disposition`)。
 - 車検証の PDF は pdf-extract (rust と同じ版) で読む。壊れた PDF で panic することがある (rust も同じ。Worker は
   wasm を作り直すので、その 1 リクエストだけが落ちる)。読めなくても登録の口は 201 (rust と同じ)。
-- role は見ない (rust も `X-Tenant-ID` だけ)。例外は rust に無い口 `PUT maintenance/new-vehicle-notify` (車両の情報の送り先を決めるので admin だけ)。
+- role は見ない (rust も `X-Tenant-ID` だけ)。例外は rust に無い口 `PUT maintenance/new-vehicle-notify`・`POST …/test` (車両の情報の送り先を決めるので admin だけ)。
 - LINE WORKS は Service Binding `ALC_LINEWORKS` の送信の口 1 本だけ (`lineworks.rs`)。その口は会社を見ないので、宛先は DB の複合の外部キーが自分の会社だと保証する行の id だけを渡す。
 - DB は `PgClient::tenant_tx` + `query_typed` 系だけ。名前付き prepared statement 禁止。Row を tx の外へ出さない
   (JSON の値は `JsonOut` で包む)。WHERE に tenant_id も明示する。SQL の意味は rust の repo と同じにする。
 - 照合の SQL (`lookup.rs`) は ippoan/alc-measurements-worker にも写しが在る。変えたらそちらも揃える。
-- `coverage_100.toml` の登録を外さない。CI の本数 (lib 21・carins_db 10・maintenance_db 12) はテストを足したら上げる。
+- `coverage_100.toml` の登録を外さない。CI の本数 (lib 22・carins_db 10・maintenance_db 14) はテストを足したら上げる。
 - public repo: ホスト名・tenant UUID・個人情報 (車検証の中身) を書かない。`v*` タグ = 本番 (Tag Release 手動)。
 - kit の rev は直下 `Cargo.toml` の 1 か所 (alc-trouble-worker と同じ rev)。

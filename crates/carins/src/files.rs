@@ -35,6 +35,7 @@ use tokio_postgres::types::Type;
 use tokio_postgres::{Error, Row};
 use uuid::Uuid;
 
+use crate::maintenance::new_vehicle_notify::notify_new;
 use crate::parse::{self, Skip};
 use crate::store::content_disposition;
 use crate::AppState;
@@ -364,7 +365,11 @@ async fn create_file(
     .await
     .map_err(|e| state.db_fail("create_file insert", &e))?;
     let parsed = match body.file_type.as_str() {
-        "application/json" => parse::apply_json(&mut pg, tenant_id, file_uuid, &data).await,
+        "application/json" => {
+            let applied = parse::apply_json(&mut pg, tenant_id, file_uuid, &data).await;
+            notify_new(&state, &mut pg, tenant_id).await;
+            applied
+        }
         "application/pdf" => parse::apply_pdf(&mut pg, tenant_id, file_uuid, &data).await,
         _ => Ok(()),
     };

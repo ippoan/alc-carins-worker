@@ -37,6 +37,10 @@
 |---|---|---|
 | `/api/maintenance/new-vehicles` | GET | 2026-10-01 以降に初めて登録された車両 (前の車検証が在る車両・登録年月日の無い車両は入らない) と、受付完了・除外の印 |
 | `/api/maintenance/new-vehicles/{car_id}` | PUT | `{accepted?, excluded?}` の印を付ける・外す (日時と人を残す。204) |
+| `/api/maintenance/new-vehicle-notify` | GET / PUT | LINE WORKS の通知先 (トークルームか個人のどちらか。PUT は admin だけ、204) と選択肢 |
+
+車検証の JSON を取り込むと (`POST /api/files`)、まだ知らせていない新しい車両を通知先へ 1 台 1 通で送る。送れなければ次の取り込みで
+送り直す。通知先を決める前に取り込んだ車両は送らない。
 
 rust の口のうち呼び手の無い 7 本は移さない: `car-inspection-files/current`・`car-inspections/renew`・`car-inspections/{id}`・
 `files/not-attached`・`GET files/{uuid}`・`files/{uuid}/delete`・`files/{uuid}/restore`。

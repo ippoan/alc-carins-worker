@@ -5,6 +5,7 @@
 //! - [`car_inspections`] — 車検証の一覧 (現在・期限の近いもの・車両ごとの履歴)・分類の候補・期限の照合
 //! - [`plate_history`] — ナンバーの一連番号から、車両ごとのナンバーの移り変わり (ETC の引き継ぎの候補。nginx が device JWT で読む)
 //! - [`files`] — 車検証のファイル (登録・一覧・取り出し・R2 に在るかの確かめ)。登録した JSON / PDF は [`parse`] が読む
+//! - [`lineworks`] — LINE WORKS への送信 (ippoan/alc-lineworks-worker を呼ぶ)
 //! - [`nfc_tags`] — NFC タグと車検証の紐づけ
 //! - [`maintenance`] — 車両整備 (車両・カテゴリ・整備記録・添付)
 //!
@@ -18,6 +19,7 @@
 
 pub mod car_inspections;
 pub mod files;
+pub mod lineworks;
 pub mod lookup;
 pub mod maintenance;
 pub mod nfc_tags;
@@ -47,6 +49,8 @@ pub struct AppState {
     pub carins_files: Option<SharedStore>,
     /// 整備記録の添付の置き場 (R2 の binding `MAINTENANCE_R2`)。無ければ添付の読み書きは 503 (rust の storage 無しと同じ)
     pub maintenance_files: Option<SharedStore>,
+    /// alc-lineworks-worker (Service Binding `ALC_LINEWORKS`)。無ければ通知を送らない
+    pub lineworks: Option<lineworks::SharedLineworks>,
 }
 
 impl AppState {

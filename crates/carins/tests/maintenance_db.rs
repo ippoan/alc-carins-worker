@@ -1092,15 +1092,27 @@ async fn registered(app: &App, t: Uuid, mg_no: &str, car_id: &str, m: &str) {
     ok(app, "POST", "/api/files", t, Some(body), 201).await;
 }
 
-/// 利用者のヘッダを付けて印を書く
 async fn mark_as(app: &App, t: Uuid, car_id: &str, email: &str, body: Value) -> u16 {
+    put_as(
+        app,
+        t,
+        &format!("{NEW_VEHICLES}/{car_id}"),
+        email,
+        "admin",
+        body,
+    )
+    .await
+}
+
+/// 利用者のヘッダを付けて PUT する
+async fn put_as(app: &App, t: Uuid, uri: &str, email: &str, role: &str, body: Value) -> u16 {
     let req = axum::http::Request::builder()
         .method("PUT")
-        .uri(format!("{NEW_VEHICLES}/{car_id}"))
+        .uri(uri)
         .header("X-Tenant-ID", t.to_string())
         .header("X-User-ID", Uuid::new_v4().to_string())
         .header("X-User-Email", email)
-        .header("X-User-Role", "admin")
+        .header("X-User-Role", role)
         .header("content-type", "application/json")
         .body(axum::body::Body::from(body.to_string()))
         .unwrap();
@@ -1108,6 +1120,167 @@ async fn mark_as(app: &App, t: Uuid, car_id: &str, email: &str, body: Value) -> 
 }
 
 const NEW_VEHICLES: &str = "/api/maintenance/new-vehicles";
+const NOTIFY: &str = "/api/maintenance/new-vehicle-notify";
+
+/// 通知先の行を作る (トークルーム、LINE WORKS の個人、メールの個人)
+async fn destinations(t: Uuid) -> (Uuid, Uuid, Uuid) {
+    let (bot, channel, person, mail) = (
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    );
+    let su = admin().await;
+    su.execute(
+        "INSERT INTO alc_api.bot_configs (id, tenant_id, provider, name, client_id, client_secret_encrypted, \
+             service_account, bot_id) VALUES ($1, $2, 'lineworks', 'b', '', '', '', ($1::uuid)::text)",
+        &[&bot, &t],
+    )
+    .await
+    .unwrap();
+    su.execute(
+        "INSERT INTO alc_api.lineworks_channels (id, tenant_id, bot_config_id, channel_id, title) \
+             VALUES ($1, $2, $3, $4, '車両'), (gen_random_uuid(), $2, $3, 'gone', NULL)",
+        &[&channel, &t, &bot, &channel.to_string()],
+    )
+    .await
+    .unwrap();
+    su.execute(
+        "UPDATE alc_api.lineworks_channels SET active = false WHERE tenant_id = $1 AND channel_id = 'gone'",
+        &[&t],
+    )
+    .await
+    .unwrap();
+    su.execute(
+        "INSERT INTO alc_api.notify_recipients (id, tenant_id, name, provider, lineworks_user_id, email) \
+             VALUES ($1, $3, '担当', 'lineworks', 'u', NULL), ($2, $3, 'メール', 'email', NULL, 'm@example.com')",
+        &[&person, &mail, &t],
+    )
+    .await
+    .unwrap();
+    (channel, person, mail)
+}
+
+async fn set_notify(app: &App, t: Uuid, channel: Option<Uuid>, recipient: Option<Uuid>) -> u16 {
+    let body = json!({"lineworks_channel_id": channel, "notify_recipient_id": recipient});
+    put_as(app, t, NOTIFY, "a@example.com", "admin", body).await
+}
+
+#[tokio::test]
+async fn new_vehicle_notify_settings() {
+    let app = app().await;
+    let t = tenant().await;
+    let other = tenant().await;
+    let (channel, person, mail) = destinations(t).await;
+    let (other_channel, other_person, _) = destinations(other).await;
+
+    // 選択肢は、今いるトークルームと LINE WORKS の個人の、id と名前だけ
+    let empty = json!({
+        "lineworks_channel_id": null, "notify_recipient_id": null,
+        "channels": [{"id": channel, "name": "車両"}], "recipients": [{"id": person, "name": "担当"}]
+    });
+    assert_eq!(ok(&app, "GET", NOTIFY, t, None, 200).await, empty);
+
+    // 管理者だけ
+    let body = json!({"lineworks_channel_id": channel, "notify_recipient_id": null});
+    assert_eq!(
+        put_as(&app, t, NOTIFY, "a@example.com", "viewer", body.clone()).await,
+        403
+    );
+    assert_eq!(status(&app, "PUT", NOTIFY, t, Some(body)).await, 403);
+
+    // 両方・別の会社の行・LINE WORKS でない個人は 400 で、何も残らない
+    assert_eq!(set_notify(&app, t, Some(channel), Some(person)).await, 400);
+    assert_eq!(set_notify(&app, t, Some(other_channel), None).await, 400);
+    assert_eq!(set_notify(&app, t, None, Some(other_person)).await, 400);
+    assert_eq!(set_notify(&app, t, None, Some(mail)).await, 400);
+    assert_eq!(ok(&app, "GET", NOTIFY, t, None, 200).await, empty);
+    // 口を通さなくても、DB が別の会社の行を止める
+    let direct = admin()
+        .await
+        .execute(
+            "INSERT INTO alc_api.maintenance_new_vehicle_notify (tenant_id, lineworks_channel_id) VALUES ($1, $2)",
+            &[&t, &other_channel],
+        )
+        .await;
+    assert_eq!(direct.unwrap_err().code().unwrap().code(), "23503");
+
+    assert_eq!(set_notify(&app, t, Some(channel), None).await, 204);
+    assert_eq!(set_notify(&app, t, None, Some(person)).await, 204);
+    let got = ok(&app, "GET", NOTIFY, t, None, 200).await;
+    assert!(got["lineworks_channel_id"].is_null());
+    assert_eq!(got["notify_recipient_id"], json!(person));
+
+    let broken = build(broken_client().await);
+    assert_eq!(set_notify(&broken, t, None, None).await, 500);
+    assert_logs_clean(&broken, &[t.to_string()]);
+}
+
+#[tokio::test]
+async fn new_vehicles_are_notified_once() {
+    let app = app().await;
+    let t = tenant().await;
+    let (channel, person, _) = destinations(t).await;
+    let take = || std::mem::take(&mut *app.lineworks.sent.lock().unwrap());
+    let reply = |r| *app.lineworks.reply.lock().unwrap() = r;
+
+    // 通知先が無ければ送らない。「送らない」を保存しただけでも同じ
+    registered(&app, t, "400000000001", "BEFORE-1", "11").await;
+    assert_eq!(set_notify(&app, t, None, None).await, 204);
+    registered(&app, t, "400000000002", "BEFORE-2", "11").await;
+    assert!(take().is_empty());
+
+    // 決めた後に取り込んだ新しい車両だけを、1 回だけ送る (前の 2 台と、古い車両は送らない)
+    assert_eq!(set_notify(&app, t, Some(channel), None).await, 204);
+    registered(&app, t, "400000000003", "OLD", "9").await;
+    registered(&app, t, "400000000004", "NEW-1", "12").await;
+    registered(&app, t, "400000000004", "NEW-1", "12").await;
+    let sent = take();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["channel_id"], json!(channel));
+    assert_eq!(
+        sent[0]["text"],
+        "新しい車両が登録されました。\n登録番号: 試験 100 あ 1\n車体の形状: トラクタ\n車名: 試験車\n\
+         登録年月日: 2026-12-01\n\n書類がそろったら「受付完了」を押してください。\n\
+         https://maintenance.ippoan.org/new-vehicles"
+    );
+
+    // 同時に走った別の取り込みが先に知らせた車両は、こちらからは送らない
+    registered(&app, t, "400000000007", "RACE-NONE", "12").await;
+    assert!(take().is_empty());
+
+    // 宛先を変えても、前の 2 台は送らない。送れなければ取り込みは成功のまま、次の取り込みで送り直す
+    assert_eq!(set_notify(&app, t, None, Some(person)).await, 204);
+    reply(Ok(502));
+    registered(&app, t, "400000000005", "NEW-2", "10").await;
+    assert_eq!(take().len(), 1);
+    reply(Err(carins::lineworks::Unreachable("fetch")));
+    // 失敗が続く間は、1 回の取り込みで 1 通だけ試す
+    registered(&app, t, "400000000006", "NEW-3", "11").await;
+    assert_eq!(take().len(), 1);
+    reply(Ok(200));
+    registered(&app, t, "400000000003", "OLD", "9").await;
+    let sent = take();
+    assert_eq!(sent.len(), 2);
+    assert!(sent.iter().all(|s| s["recipient_id"] == json!(person)));
+    assert_eq!(
+        app.logs(),
+        [
+            "carins: new-vehicle notify failed: lineworks (status 502)",
+            "carins: new-vehicle notify failed: lineworks (fetch)"
+        ]
+    );
+
+    // binding が無ければ何もしない。DB の失敗はログだけ
+    use carins::maintenance::new_vehicle_notify::notify_new;
+    let mut state = app.state.clone();
+    notify_new(&state, &mut broken_client().await, t).await;
+    assert!(app.logs()[2].starts_with("carins: new-vehicle notify failed: db ("));
+    state.lineworks = None;
+    notify_new(&state, &mut broken_client().await, t).await;
+    assert_eq!(app.logs().len(), 3);
+    assert_logs_clean(&app, &[t.to_string(), "試験".into()]);
+}
 
 #[tokio::test]
 async fn new_vehicles_list_and_marks() {
@@ -1263,6 +1436,7 @@ async fn db_failures_are_500_with_fixed_logs() {
             "/api/maintenance/new-vehicles/a".into(),
             Some(json!({"accepted": true})),
         ),
+        ("GET", NOTIFY.into(), None),
     ];
     let n = calls.len();
     for (method, uri, body) in calls {

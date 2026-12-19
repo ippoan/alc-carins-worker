@@ -311,6 +311,8 @@ mod tests {
                 car_shape: String::new(),
                 car_use: String::new(),
                 private_business: String::new(),
+                owner_name: String::new(),
+                user_name: String::new(),
                 registered_on: day(d),
                 accepted_at: None,
                 accepted_by: None,

@@ -10,7 +10,7 @@
 //!
 //! 対象の車両は毎回 car_inspection から求める (印の表に写しを持たない)。所有者や使用者の変更で登録年月日だけ
 //! 新しくなった車両は、前の車検証が在るので入らない。登録年月日の無い車検証 (軽自動車など) しか無い車両も入らない。
-//! 所有者・使用者・住所・車台番号は返さない。
+//! 所有者と使用者は名前だけ返す。住所・車台番号は返さない。
 
 use std::collections::BTreeMap;
 
@@ -41,7 +41,8 @@ pub mod sql {
             ci."GrantdateE", ci."GrantdateY", ci."GrantdateM", ci."GrantdateD",
             nv.accepted_at, nv.accepted_by, nv.excluded_at, nv.excluded_by,
             ci."CarShape", ci."Use", ci."PrivateBusiness",
-            ci.created_at, nv.notified_at IS NOT NULL
+            ci.created_at, nv.notified_at IS NOT NULL,
+            ci."OwnernameLowLevelChar", ci."UsernameLowLevelChar"
         FROM alc_api.car_inspection ci
         LEFT JOIN alc_api.maintenance_new_vehicles nv
           ON nv.tenant_id = ci.tenant_id AND nv.car_id = ci."CarId"
@@ -78,6 +79,9 @@ pub struct NewVehicle {
     pub car_use: String,
     /// 自家用・事業用の別
     pub private_business: String,
+    pub owner_name: String,
+    /// 車検証が `＊＊＊` (所有者に同じ) なら所有者の名前
+    pub user_name: String,
     /// 登録年月日。一覧では最も古い車検証のもので、必ず在る
     pub registered_on: Option<NaiveDate>,
     pub accepted_at: Option<DateTime<Utc>>,
@@ -98,6 +102,13 @@ pub struct Certificate {
 }
 
 impl TxOutput for Certificate {}
+
+/// 使用者の名前。`＊＊＊` は所有者に同じ
+pub fn user_name(user: &str, owner: &str) -> String {
+    let user = user.trim();
+    let same = !user.is_empty() && user.chars().all(|c| matches!(c, '＊' | '*'));
+    if same { owner.trim() } else { user }.to_owned()
+}
 
 /// 車検証 (取り込んだ順) を車両ごとにまとめ、`since` 以降に初めて登録された車両を登録年月日の新しい順に返す。
 /// 登録年月日の読めない車検証は交付日で前のものかを見る (前の車検証を見落として新しい車両にしないため)
@@ -150,6 +161,8 @@ pub async fn certificates(pg: &mut PgClient, tenant_id: Uuid) -> Result<Vec<Cert
                         car_shape: r.get(15),
                         car_use: r.get(16),
                         private_business: r.get(17),
+                        owner_name: r.get::<_, String>(20).trim().to_owned(),
+                        user_name: user_name(r.get(21), r.get(20)),
                         registered_on: grant_date(r.get(3), r.get(4), r.get(5), r.get(6)),
                         accepted_at: r.get(11),
                         accepted_by: r.get(12),
@@ -261,6 +274,8 @@ mod tests {
                 car_shape: String::new(),
                 car_use: String::new(),
                 private_business: String::new(),
+                owner_name: String::new(),
+                user_name: String::new(),
                 registered_on: registered,
                 accepted_at: None,
                 accepted_by: None,
@@ -268,6 +283,13 @@ mod tests {
                 excluded_by: None,
             },
         }
+    }
+
+    #[test]
+    fn user_is_the_owner_when_the_certificate_says_so() {
+        assert_eq!(user_name("＊＊＊", "所有者　"), "所有者");
+        assert_eq!(user_name("使用者 ", "所有者"), "使用者");
+        assert_eq!(user_name("", "所有者"), "");
     }
 
     #[test]

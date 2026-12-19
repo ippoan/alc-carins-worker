@@ -1162,8 +1162,8 @@ async fn destinations(t: Uuid) -> (Uuid, Uuid, Uuid) {
     (channel, person, mail)
 }
 
-async fn set_notify(app: &App, t: Uuid, channel: Option<Uuid>, recipient: Option<Uuid>) -> u16 {
-    let body = json!({"lineworks_channel_id": channel, "notify_recipient_id": recipient});
+async fn set_notify(app: &App, t: Uuid, channels: &[Uuid], recipients: &[Uuid]) -> u16 {
+    let body = json!({"lineworks_channel_ids": channels, "notify_recipient_ids": recipients});
     put_as(app, t, NOTIFY, "a@example.com", "admin", body).await
 }
 
@@ -1177,43 +1177,51 @@ async fn new_vehicle_notify_settings() {
 
     // 選択肢は、今いるトークルームと LINE WORKS の個人の、id と名前だけ
     let empty = json!({
-        "lineworks_channel_id": null, "notify_recipient_id": null,
+        "lineworks_channel_ids": [], "notify_recipient_ids": [],
         "channels": [{"id": channel, "name": "車両"}], "recipients": [{"id": person, "name": "担当"}]
     });
     assert_eq!(ok(&app, "GET", NOTIFY, t, None, 200).await, empty);
 
     // 管理者だけ
-    let body = json!({"lineworks_channel_id": channel, "notify_recipient_id": null});
+    let body = json!({"lineworks_channel_ids": [channel], "notify_recipient_ids": []});
     assert_eq!(
         put_as(&app, t, NOTIFY, "a@example.com", "viewer", body.clone()).await,
         403
     );
     assert_eq!(status(&app, "PUT", NOTIFY, t, Some(body)).await, 403);
 
-    // 両方・別の会社の行・LINE WORKS でない個人は 400 で、何も残らない
-    assert_eq!(set_notify(&app, t, Some(channel), Some(person)).await, 400);
-    assert_eq!(set_notify(&app, t, Some(other_channel), None).await, 400);
-    assert_eq!(set_notify(&app, t, None, Some(other_person)).await, 400);
-    assert_eq!(set_notify(&app, t, None, Some(mail)).await, 400);
+    // 選べない宛先 (別の会社の行・LINE WORKS でない個人) が 1 つでも混ざれば 400 で、何も変わらない
+    assert_eq!(set_notify(&app, t, &[other_channel], &[]).await, 400);
+    assert_eq!(set_notify(&app, t, &[channel], &[other_person]).await, 400);
+    assert_eq!(set_notify(&app, t, &[channel], &[person, mail]).await, 400);
     assert_eq!(ok(&app, "GET", NOTIFY, t, None, 200).await, empty);
     // 口を通さなくても、DB が別の会社の行を止める
     let direct = admin()
         .await
         .execute(
-            "INSERT INTO alc_api.maintenance_new_vehicle_notify (tenant_id, lineworks_channel_id) VALUES ($1, $2)",
+            "INSERT INTO alc_api.maintenance_new_vehicle_notify_targets (tenant_id, lineworks_channel_id) VALUES ($1, $2)",
             &[&t, &other_channel],
         )
         .await;
     assert_eq!(direct.unwrap_err().code().unwrap().code(), "23503");
 
-    assert_eq!(set_notify(&app, t, Some(channel), None).await, 204);
-    assert_eq!(set_notify(&app, t, None, Some(person)).await, 204);
+    // 複数を選べて、保存するたびに全部を置き換える (同じ宛先を重ねても 1 つ)
+    assert_eq!(
+        set_notify(&app, t, &[channel, channel], &[person]).await,
+        204
+    );
     let got = ok(&app, "GET", NOTIFY, t, None, 200).await;
-    assert!(got["lineworks_channel_id"].is_null());
-    assert_eq!(got["notify_recipient_id"], json!(person));
+    assert_eq!(got["lineworks_channel_ids"], json!([channel]));
+    assert_eq!(got["notify_recipient_ids"], json!([person]));
+    assert_eq!(set_notify(&app, t, &[], &[person]).await, 204);
+    let got = ok(&app, "GET", NOTIFY, t, None, 200).await;
+    assert_eq!(got["lineworks_channel_ids"], json!([]));
+    assert_eq!(got["notify_recipient_ids"], json!([person]));
+    assert_eq!(set_notify(&app, t, &[], &[]).await, 204);
+    assert_eq!(ok(&app, "GET", NOTIFY, t, None, 200).await, empty);
 
     let broken = build(broken_client().await);
-    assert_eq!(set_notify(&broken, t, None, None).await, 500);
+    assert_eq!(set_notify(&broken, t, &[], &[]).await, 500);
     assert_logs_clean(&broken, &[t.to_string()]);
 }
 
@@ -1227,12 +1235,12 @@ async fn new_vehicles_are_notified_once() {
 
     // 通知先が無ければ送らない。「送らない」を保存しただけでも同じ
     registered(&app, t, "400000000001", "BEFORE-1", "11").await;
-    assert_eq!(set_notify(&app, t, None, None).await, 204);
+    assert_eq!(set_notify(&app, t, &[], &[]).await, 204);
     registered(&app, t, "400000000002", "BEFORE-2", "11").await;
     assert!(take().is_empty());
 
     // 決めた後に取り込んだ新しい車両だけを、1 回だけ送る (前の 2 台と、古い車両は送らない)
-    assert_eq!(set_notify(&app, t, Some(channel), None).await, 204);
+    assert_eq!(set_notify(&app, t, &[channel], &[]).await, 204);
     registered(&app, t, "400000000003", "OLD", "9").await;
     registered(&app, t, "400000000004", "NEW-1", "12").await;
     registered(&app, t, "400000000004", "NEW-1", "12").await;
@@ -1251,7 +1259,7 @@ async fn new_vehicles_are_notified_once() {
     assert!(take().is_empty());
 
     // 宛先を変えても、前の 2 台は送らない。送れなければ取り込みは成功のまま、次の取り込みで送り直す
-    assert_eq!(set_notify(&app, t, None, Some(person)).await, 204);
+    assert_eq!(set_notify(&app, t, &[], &[person]).await, 204);
     reply(Ok(502));
     registered(&app, t, "400000000005", "NEW-2", "10").await;
     assert_eq!(take().len(), 1);
@@ -1264,11 +1272,21 @@ async fn new_vehicles_are_notified_once() {
     let sent = take();
     assert_eq!(sent.len(), 2);
     assert!(sent.iter().all(|s| s["recipient_id"] == json!(person)));
+
+    // 通知先が複数なら全部へ送る。片方にだけ届いたら知らせたことにし、送り直さない
+    assert_eq!(set_notify(&app, t, &[channel], &[person]).await, 204);
+    app.lineworks.fail_channels.store(true, Ordering::SeqCst);
+    registered(&app, t, "400000000008", "NEW-4", "12").await;
+    assert_eq!(take().len(), 2);
+    app.lineworks.fail_channels.store(false, Ordering::SeqCst);
+    registered(&app, t, "400000000003", "OLD", "9").await;
+    assert!(take().is_empty());
     assert_eq!(
         app.logs(),
         [
             "carins: new-vehicle notify failed: lineworks (status 502)",
-            "carins: new-vehicle notify failed: lineworks (fetch)"
+            "carins: new-vehicle notify failed: lineworks (fetch)",
+            "carins: new-vehicle notify failed: lineworks (status 404)"
         ]
     );
 
@@ -1276,10 +1294,21 @@ async fn new_vehicles_are_notified_once() {
     use carins::maintenance::new_vehicle_notify::notify_new;
     let mut state = app.state.clone();
     notify_new(&state, &mut broken_client().await, t).await;
-    assert!(app.logs()[2].starts_with("carins: new-vehicle notify failed: db ("));
+    assert!(app.logs()[3].starts_with("carins: new-vehicle notify failed: db ("));
     state.lineworks = None;
     notify_new(&state, &mut broken_client().await, t).await;
-    assert_eq!(app.logs().len(), 3);
+    assert_eq!(app.logs().len(), 4);
+    // notify_from の行が無ければ送らない
+    admin()
+        .await
+        .execute(
+            "DELETE FROM alc_api.maintenance_new_vehicle_notify WHERE tenant_id = $1",
+            &[&t],
+        )
+        .await
+        .unwrap();
+    registered(&app, t, "400000000009", "NEW-5", "12").await;
+    assert!(take().is_empty());
     assert_logs_clean(&app, &[t.to_string(), "試験".into()]);
 }
 

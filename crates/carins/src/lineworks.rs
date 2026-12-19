@@ -4,7 +4,7 @@
 //! (型は ippoan/alc-trouble-worker の `service.rs` から、要る 1 本だけにしたもの)。
 //!
 //! **送信の口は宛先の行の id から会社を引き、呼び手の会社を見ない。** 渡してよいのは、自分の会社の行だと DB が
-//! 保証している id だけ (`maintenance_new_vehicle_notify` の複合の外部キー)。
+//! 保証している id だけ (`maintenance_new_vehicle_notify_targets` の複合の外部キー)。
 //! await を `tenant_tx` の閉包の中に入れない。
 
 use std::sync::Arc;

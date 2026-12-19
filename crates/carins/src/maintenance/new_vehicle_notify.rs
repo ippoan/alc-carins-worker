@@ -2,18 +2,20 @@
 //!
 //! - `GET /maintenance/new-vehicle-notify` — 今の通知先と選択肢。選択肢は id と名前だけ
 //!   (宛先の一覧の口 `/api/notify/recipients` は電話・メールも返すので、画面に使わせない)
-//! - `PUT /maintenance/new-vehicle-notify` — `{lineworks_channel_id, notify_recipient_id}` のどちらか一方。どちらも
-//!   null なら送らない。204。**管理者だけ** (403)。両方・自分の会社に無い・使えない宛先は 400
+//! - `PUT /maintenance/new-vehicle-notify` — `{lineworks_channel_ids, notify_recipient_ids}` (全部を置き換える)。
+//!   どちらも空なら送らない。204。**管理者だけ** (403)。自分の会社に無い・使えない宛先が 1 つでもあれば 400 で何も変えない
 //!
 //! 送るのは車検証の JSON を取り込んだ直後 ([`notify_new`]。`POST /files` から)。対象は、一覧に出る車両のうち、
 //! まだ知らせておらず、除外しておらず、最初の車検証を通知先を決めた後に取り込んだもの。
 //!
 //! - 先に `notified_at` を付け、付けられた 1 人だけが送る (同時に取り込んでも 2 通にならない)。送れなければ外し、
 //!   次の車検証の取り込みで送り直す。付けた後に Worker が落ちると、その車両は知らされない (2 通送らない方を選ぶ)
-//! - 1 回の取り込みで最初に失敗したらそこで止める (直らない失敗で、取り込みを台数ぶん待たせない)
+//! - 通知先が複数なら全部へ送り、1 つでも届けば知らせたことにする (届いた人へ 2 通目を送らないため。届かなかった
+//!   宛先はログだけ)。送り直すのは、どこにも届かなかったときだけ
+//! - 1 回の取り込みでどこにも届かない車両が出たらそこで止める (直らない失敗で、取り込みを台数ぶん待たせない)
 //! - 失敗しても取り込みの応答は変えない。ログは固定の語と status だけ
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use alc_core_wasm::{AuthUser, TenantId};
 use alc_worker_db::{PgClient, TxOutput};
@@ -23,7 +25,7 @@ use axum::routing::get;
 use axum::{Extension, Json, Router};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
-use tokio_postgres::types::Type;
+use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::Error;
 use uuid::Uuid;
 
@@ -37,8 +39,11 @@ use crate::AppState;
 const PAGE_URL: &str = "https://maintenance.ippoan.org/new-vehicles";
 
 pub mod sql {
-    pub const GET: &str = "SELECT lineworks_channel_id, notify_recipient_id, notify_from \
-         FROM alc_api.maintenance_new_vehicle_notify WHERE tenant_id = $1";
+    pub const TARGETS: &str =
+        "SELECT t.lineworks_channel_id, t.notify_recipient_id, n.notify_from \
+         FROM alc_api.maintenance_new_vehicle_notify_targets t \
+         JOIN alc_api.maintenance_new_vehicle_notify n ON n.tenant_id = t.tenant_id \
+         WHERE t.tenant_id = $1 ORDER BY t.id";
 
     /// Bot が今いるトークルーム。名前が無ければ LINE WORKS 側の id
     pub const CHANNELS: &str = "SELECT id, COALESCE(NULLIF(btrim(title), ''), channel_id) \
@@ -47,19 +52,25 @@ pub mod sql {
     pub const RECIPIENTS: &str = "SELECT id, name FROM alc_api.notify_recipients \
          WHERE tenant_id = $1 AND provider = 'lineworks' AND enabled ORDER BY name, id";
 
-    /// 選択肢に無い宛先なら 0 行。「送らない」から宛先を決めたときに `notify_from` を今にする
-    pub const PUT: &str = "INSERT INTO alc_api.maintenance_new_vehicle_notify AS n \
+    /// 選択肢に在る宛先の数 (`$2` = トークルーム、`$3` = 個人)
+    pub const COUNT_VALID: &str = "SELECT \
+         (SELECT count(*) FROM alc_api.lineworks_channels \
+           WHERE tenant_id = $1 AND active AND id = ANY($2)) \
+         + (SELECT count(*) FROM alc_api.notify_recipients \
+           WHERE tenant_id = $1 AND provider = 'lineworks' AND enabled AND id = ANY($3))";
+
+    /// 「送らない」から宛先を決めるときだけ `notify_from` を今にする ([`CLEAR`] の前に流す)
+    pub const START: &str = "INSERT INTO alc_api.maintenance_new_vehicle_notify (tenant_id) VALUES ($1) \
+         ON CONFLICT (tenant_id) DO UPDATE SET notify_from = now() \
+         WHERE NOT EXISTS (SELECT 1 FROM alc_api.maintenance_new_vehicle_notify_targets WHERE tenant_id = $1)";
+
+    pub const CLEAR: &str =
+        "DELETE FROM alc_api.maintenance_new_vehicle_notify_targets WHERE tenant_id = $1";
+
+    pub const ADD: &str = "INSERT INTO alc_api.maintenance_new_vehicle_notify_targets \
              (tenant_id, lineworks_channel_id, notify_recipient_id) \
-         SELECT $1, $2, $3 \
-         WHERE ($2 IS NULL OR EXISTS (SELECT 1 FROM alc_api.lineworks_channels \
-                 WHERE tenant_id = $1 AND id = $2 AND active)) \
-           AND ($3 IS NULL OR EXISTS (SELECT 1 FROM alc_api.notify_recipients \
-                 WHERE tenant_id = $1 AND id = $3 AND provider = 'lineworks' AND enabled)) \
-         ON CONFLICT (tenant_id) DO UPDATE SET \
-             lineworks_channel_id = EXCLUDED.lineworks_channel_id, \
-             notify_recipient_id = EXCLUDED.notify_recipient_id, \
-             notify_from = CASE WHEN n.lineworks_channel_id IS NULL AND n.notify_recipient_id IS NULL \
-                 THEN now() ELSE n.notify_from END";
+         SELECT $1, x, NULL::uuid FROM unnest($2) x \
+         UNION ALL SELECT $1, NULL::uuid, x FROM unnest($3) x";
 
     /// 既に知らせた車両なら 0 行
     pub const CLAIM: &str = "INSERT INTO alc_api.maintenance_new_vehicles AS nv \
@@ -71,22 +82,14 @@ pub mod sql {
          WHERE tenant_id = $1 AND car_id = $2";
 }
 
+/// 通知先 1 つ。`notify_from` は会社で 1 つ (どの行も同じ)
 #[derive(Debug, Clone, Copy)]
-pub struct Settings {
-    pub lineworks_channel_id: Option<Uuid>,
-    pub notify_recipient_id: Option<Uuid>,
+pub struct NotifyTarget {
+    pub target: Target,
     pub notify_from: DateTime<Utc>,
 }
 
-impl TxOutput for Settings {}
-
-impl Settings {
-    fn target(&self) -> Option<Target> {
-        self.lineworks_channel_id
-            .map(Target::Channel)
-            .or(self.notify_recipient_id.map(Target::Recipient))
-    }
-}
+impl TxOutput for NotifyTarget {}
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Choice {
@@ -98,29 +101,36 @@ impl TxOutput for Choice {}
 
 #[derive(Debug, Serialize)]
 pub struct NotifyResponse {
-    pub lineworks_channel_id: Option<Uuid>,
-    pub notify_recipient_id: Option<Uuid>,
+    pub lineworks_channel_ids: Vec<Uuid>,
+    pub notify_recipient_ids: Vec<Uuid>,
     pub channels: Vec<Choice>,
     pub recipients: Vec<Choice>,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+/// 同じ宛先を 2 回書いても 1 つに数える
+#[derive(Debug, Clone, Deserialize)]
 pub struct NotifyRequest {
-    pub lineworks_channel_id: Option<Uuid>,
-    pub notify_recipient_id: Option<Uuid>,
+    pub lineworks_channel_ids: BTreeSet<Uuid>,
+    pub notify_recipient_ids: BTreeSet<Uuid>,
 }
 
-async fn settings(pg: &mut PgClient, tenant_id: Uuid) -> Result<Option<Settings>, Error> {
+async fn targets(pg: &mut PgClient, tenant_id: Uuid) -> Result<Vec<NotifyTarget>, Error> {
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
-            let row = tx
-                .query_typed_opt(sql::GET, &[(&tenant_id, Type::UUID)])
+            let rows = tx
+                .query_typed(sql::TARGETS, &[(&tenant_id, Type::UUID)])
                 .await?;
-            Ok(row.map(|r| Settings {
-                lineworks_channel_id: r.get(0),
-                notify_recipient_id: r.get(1),
-                notify_from: r.get(2),
-            }))
+            Ok(rows
+                .iter()
+                .filter_map(|r| {
+                    let channel = r.get::<_, Option<Uuid>>(0).map(Target::Channel);
+                    let recipient = r.get::<_, Option<Uuid>>(1).map(Target::Recipient);
+                    Some(NotifyTarget {
+                        target: channel.or(recipient)?,
+                        notify_from: r.get(2),
+                    })
+                })
+                .collect())
         })
     })
     .await
@@ -147,29 +157,54 @@ async fn choices(
 }
 
 async fn read(pg: &mut PgClient, tenant_id: Uuid) -> Result<NotifyResponse, Error> {
-    let current = settings(pg, tenant_id).await?;
-    Ok(NotifyResponse {
-        lineworks_channel_id: current.and_then(|s| s.lineworks_channel_id),
-        notify_recipient_id: current.and_then(|s| s.notify_recipient_id),
+    let mut out = NotifyResponse {
+        lineworks_channel_ids: Vec::new(),
+        notify_recipient_ids: Vec::new(),
         channels: choices(pg, tenant_id, sql::CHANNELS).await?,
         recipients: choices(pg, tenant_id, sql::RECIPIENTS).await?,
-    })
+    };
+    for t in targets(pg, tenant_id).await? {
+        match t.target {
+            Target::Channel(id) => out.lineworks_channel_ids.push(id),
+            Target::Recipient(id) => out.notify_recipient_ids.push(id),
+        }
+    }
+    Ok(out)
 }
 
+/// 使えない宛先が混ざっていれば何も変えずに false
 async fn save(pg: &mut PgClient, tenant_id: Uuid, req: NotifyRequest) -> Result<bool, Error> {
+    let channels: Vec<Uuid> = req.lineworks_channel_ids.into_iter().collect();
+    let recipients: Vec<Uuid> = req.notify_recipient_ids.into_iter().collect();
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
-            let n = tx
-                .execute_typed(
-                    sql::PUT,
+            let valid: i64 = tx
+                .query_typed_one(
+                    sql::COUNT_VALID,
                     &[
                         (&tenant_id, Type::UUID),
-                        (&req.lineworks_channel_id, Type::UUID),
-                        (&req.notify_recipient_id, Type::UUID),
+                        (&channels, Type::UUID_ARRAY),
+                        (&recipients, Type::UUID_ARRAY),
                     ],
                 )
-                .await?;
-            Ok(n > 0)
+                .await?
+                .get(0);
+            if valid != (channels.len() + recipients.len()) as i64 {
+                return Ok(false);
+            }
+            let tenant = [(&tenant_id as &(dyn ToSql + Sync), Type::UUID)];
+            tx.execute_typed(sql::START, &tenant).await?;
+            tx.execute_typed(sql::CLEAR, &tenant).await?;
+            tx.execute_typed(
+                sql::ADD,
+                &[
+                    (&tenant_id, Type::UUID),
+                    (&channels, Type::UUID_ARRAY),
+                    (&recipients, Type::UUID_ARRAY),
+                ],
+            )
+            .await?;
+            Ok(true)
         })
     })
     .await
@@ -230,19 +265,24 @@ async fn notify_all(state: &AppState, pg: &mut PgClient, tenant_id: Uuid) -> Res
     let Some(lw) = &state.lineworks else {
         return Ok(());
     };
-    let Some(current) = settings(pg, tenant_id).await? else {
-        return Ok(());
-    };
-    let Some(target) = current.target() else {
+    let targets = targets(pg, tenant_id).await?;
+    let Some(from) = targets.first().map(|t| t.notify_from) else {
         return Ok(());
     };
     let certs = certificates(pg, tenant_id).await?;
-    for v in unnotified(certs, since(), current.notify_from) {
+    for v in unnotified(certs, since(), from) {
         if mark(pg, tenant_id, v.car_id.clone(), sql::CLAIM).await? {
-            if let Err(why) = send(lw, target, &message(&v)).await {
-                (state.log)(&format!(
-                    "carins: new-vehicle notify failed: lineworks ({why})"
-                ));
+            let text = message(&v);
+            let mut reached = false;
+            for t in &targets {
+                match send(lw, t.target, &text).await {
+                    Ok(()) => reached = true,
+                    Err(why) => (state.log)(&format!(
+                        "carins: new-vehicle notify failed: lineworks ({why})"
+                    )),
+                }
+            }
+            if !reached {
                 mark(pg, tenant_id, v.car_id, sql::RELEASE).await?;
                 break;
             }
@@ -277,9 +317,6 @@ async fn put_handler(
 ) -> Result<StatusCode, StatusCode> {
     if user.is_none_or(|Extension(u)| u.role != "admin") {
         return Err(StatusCode::FORBIDDEN);
-    }
-    if req.lineworks_channel_id.is_some() && req.notify_recipient_id.is_some() {
-        return Err(StatusCode::BAD_REQUEST);
     }
     let mut pg = state.pg.lock().await;
     let saved = save(&mut pg, tenant_id, req)

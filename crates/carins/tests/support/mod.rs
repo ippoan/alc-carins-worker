@@ -56,6 +56,7 @@ pub const TABLES: &[&str] = &[
     "maintenance_files",
     "maintenance_new_vehicles",
     "maintenance_new_vehicle_notify",
+    "maintenance_new_vehicle_notify_targets",
 ];
 
 fn migrations_dir() -> std::path::PathBuf {
@@ -378,15 +379,20 @@ impl FileStore for MockStore {
 pub struct MockLineworks {
     pub sent: StdMutex<Vec<serde_json::Value>>,
     pub reply: StdMutex<Result<u16, Unreachable>>,
+    /// トークルーム宛だけ 404 にする
+    pub fail_channels: AtomicBool,
 }
 
 impl Lineworks for MockLineworks {
     fn send(&self, body: String) -> BoxFuture<'_, Result<u16, Unreachable>> {
-        self.sent
-            .lock()
-            .unwrap()
-            .push(serde_json::from_str(&body).unwrap());
-        let reply = *self.reply.lock().unwrap();
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let to_channel = body.get("channel_id").is_some();
+        self.sent.lock().unwrap().push(body);
+        let reply = if to_channel && self.fail_channels.load(Ordering::SeqCst) {
+            Ok(404)
+        } else {
+            *self.reply.lock().unwrap()
+        };
         Box::pin(async move { reply })
     }
 }
@@ -405,6 +411,7 @@ pub fn build_with(pg: PgClient, carins: bool, maintenance: bool) -> App {
     let lineworks = Arc::new(MockLineworks {
         sent: StdMutex::new(Vec::new()),
         reply: StdMutex::new(Ok(200)),
+        fail_channels: AtomicBool::new(false),
     });
     let state = AppState {
         pg: Arc::new(Mutex::new(pg)),

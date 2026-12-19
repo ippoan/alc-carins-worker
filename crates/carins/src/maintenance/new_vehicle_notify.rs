@@ -275,7 +275,7 @@ async fn put_handler(
     user: Option<Extension<AuthUser>>,
     Json(req): Json<NotifyRequest>,
 ) -> Result<StatusCode, StatusCode> {
-    if !user.is_some_and(|Extension(u)| u.role == "admin") {
+    if user.is_none_or(|Extension(u)| u.role != "admin") {
         return Err(StatusCode::FORBIDDEN);
     }
     if req.lineworks_channel_id.is_some() && req.notify_recipient_id.is_some() {

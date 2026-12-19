@@ -17,14 +17,19 @@ mod tcp;
 
 use std::sync::Arc;
 
+use alc_worker_db::PgClient;
 use axum::body::Body;
 use axum::http::{HeaderValue, Response, StatusCode};
 use carins::lineworks::SharedLineworks;
+use carins::maintenance::new_vehicle_notify::{send_daily, DAILY_CRON};
 use carins::store::SharedStore;
 use carins::{router, AppState, LogSink};
 use futures_util::lock::Mutex;
 use tower_service::Service;
-use worker::{console_error, event, Context, Env, HttpRequest, Result, WorkerVersionMetadata};
+use worker::{
+    console_error, console_log, event, Context, Env, HttpRequest, Result, ScheduleContext,
+    ScheduledEvent, WorkerVersionMetadata,
+};
 
 use crate::lineworks::LineworksBinding;
 use crate::r2::R2Store;
@@ -47,10 +52,45 @@ fn log_sink() -> LogSink {
     Arc::new(|message| console_error!("{message}"))
 }
 
+fn app_state(env: &Env, pg: PgClient) -> AppState {
+    AppState {
+        pg: Arc::new(Mutex::new(pg)),
+        log: log_sink(),
+        carins_files: store(env, CARINS_R2_BINDING),
+        maintenance_files: store(env, MAINTENANCE_R2_BINDING),
+        lineworks: env
+            .service(ALC_LINEWORKS_BINDING)
+            .ok()
+            .map(|f| Arc::new(LineworksBinding::new(f)) as SharedLineworks),
+    }
+}
+
 fn error_response(status: StatusCode, code: &str) -> Response<Body> {
     let mut resp = Response::new(Body::from(format!(r#"{{"error":"{code}"}}"#)));
     *resp.status_mut() = status;
     resp
+}
+
+/// 定時実行 (wrangler.toml の `[triggers]`、本番だけ)。毎朝 7 時 (日本時間) に、受付がまだの新規登録車両を LINE WORKS へ
+#[event(scheduled)]
+async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
+    if event.cron() != DAILY_CRON {
+        console_error!("carins: scheduled: unknown cron");
+        return;
+    }
+    let pg = match db::connect(&env).await {
+        Ok(c) => c,
+        Err(e) => {
+            console_error!("carins: {e}");
+            return;
+        }
+    };
+    let counts = send_daily(&app_state(&env, pg)).await;
+    console_log!(
+        "carins: new-vehicle daily sent {} failed {}",
+        counts.sent,
+        counts.failed
+    );
 }
 
 #[event(fetch)]
@@ -73,16 +113,7 @@ async fn fetch(req: HttpRequest, env: Env, _ctx: Context) -> Result<Response<Bod
             ));
         }
     };
-    let state = AppState {
-        pg: Arc::new(Mutex::new(pg)),
-        log: log_sink(),
-        carins_files: store(&env, CARINS_R2_BINDING),
-        maintenance_files: store(&env, MAINTENANCE_R2_BINDING),
-        lineworks: env
-            .service(ALC_LINEWORKS_BINDING)
-            .ok()
-            .map(|f| Arc::new(LineworksBinding::new(f)) as SharedLineworks),
-    };
+    let state = app_state(&env, pg);
     let mut resp = match router().with_state(state).call(req).await {
         Ok(r) => r,
         Err(e) => match e {},

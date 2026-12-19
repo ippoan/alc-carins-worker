@@ -21,6 +21,7 @@
 #     (本番のファイルを読み書きする)
 #   - env 配下 (env.staging を含む) の services が本番の Worker (トップレベルの services の service) を指さない
 #     (staging から本番の LINE WORKS へ届かないように)
+#   - トップレベルに定時実行 (triggers.crons) が在れば、どの env も crons = [] で止めている
 # 違えば exit 1。CI で毎回走らせる。陰性対照は scripts/check-exposure-test.sh。
 #
 #   bash scripts/check-exposure.sh [wrangler.toml]
@@ -94,6 +95,12 @@ for name, e in envs.items():
     for b in e.get("services", []):
         if b.get("service") in prod_services:
             err(f"env.{name} の services が本番の Worker {b['service']} を指している (env 用の Worker を指すこと)")
+
+# 定時実行は本番だけ。triggers は env に継承されるので、どの env も crons = [] で止めていること
+if cfg.get("triggers", {}).get("crons"):
+    for name, e in envs.items():
+        if e.get("triggers", {}).get("crons") != []:
+            err(f"env.{name} が triggers を crons = [] で止めていない (トップレベルの定時実行を継承する。本番だけにする)")
 
 if errors:
     sys.exit(1)

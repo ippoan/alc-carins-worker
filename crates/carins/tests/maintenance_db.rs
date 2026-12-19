@@ -1107,8 +1107,22 @@ async fn mark_as(app: &App, t: Uuid, car_id: &str, email: &str, body: Value) -> 
 
 /// 利用者のヘッダを付けて PUT する
 async fn put_as(app: &App, t: Uuid, uri: &str, email: &str, role: &str, body: Value) -> u16 {
+    user_call(app, "PUT", t, uri, email, role, body)
+        .await
+        .status
+}
+
+async fn user_call(
+    app: &App,
+    method: &str,
+    t: Uuid,
+    uri: &str,
+    email: &str,
+    role: &str,
+    body: Value,
+) -> Got {
     let req = axum::http::Request::builder()
-        .method("PUT")
+        .method(method)
         .uri(uri)
         .header("X-Tenant-ID", t.to_string())
         .header("X-User-ID", Uuid::new_v4().to_string())
@@ -1117,7 +1131,7 @@ async fn put_as(app: &App, t: Uuid, uri: &str, email: &str, role: &str, body: Va
         .header("content-type", "application/json")
         .body(axum::body::Body::from(body.to_string()))
         .unwrap();
-    send(app, req).await.status
+    send(app, req).await
 }
 
 const NEW_VEHICLES: &str = "/api/maintenance/new-vehicles";
@@ -1160,6 +1174,82 @@ async fn destinations(t: Uuid) -> (Uuid, Uuid, Uuid) {
     .await
     .unwrap();
     (channel, person, mail)
+}
+
+/// 管理者として、保存していない宛先へテストを送る
+async fn test_notify(
+    app: &App,
+    t: Uuid,
+    role: &str,
+    channels: &[Uuid],
+    recipients: &[Uuid],
+) -> Got {
+    let body = json!({"lineworks_channel_ids": channels, "notify_recipient_ids": recipients});
+    user_call(
+        app,
+        "POST",
+        t,
+        &format!("{NOTIFY}/test"),
+        "a@example.com",
+        role,
+        body,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn notify_test_sends_the_real_tables() {
+    let app = app().await;
+    let t = tenant().await;
+    let other = tenant().await;
+    let (channel, person, _) = destinations(t).await;
+    let (other_channel, _, _) = destinations(other).await;
+    let take = || std::mem::take(&mut *app.lineworks.sent.lock().unwrap());
+
+    // 残りが無ければ、無いことを 1 通
+    let got = test_notify(&app, t, "admin", &[channel], &[]).await;
+    assert_eq!(
+        (got.status, got.json()),
+        (200, json!({"sent": 1, "failed": 0}))
+    );
+    assert!(take()[0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("受付がまだの車両はありません"));
+
+    // 残っている車両を 1 台 1 通で、宛先の全部へ。保存はしない
+    registered(&app, t, "600000000001", "T-1", "11").await;
+    registered(&app, t, "600000000002", "T-2", "12").await;
+    app.lineworks.fail_channels.store(true, Ordering::SeqCst);
+    let got = test_notify(&app, t, "admin", &[channel], &[person]).await;
+    assert_eq!(got.json(), json!({"sent": 2, "failed": 2}));
+    let sent = take();
+    assert_eq!(sent.len(), 4);
+    let text = sent[0]["text"].as_str().unwrap();
+    assert!(text.starts_with("【テスト：受付がまだの車両 1/2】\n登録番号　：試験100あ1\n"));
+    let saved = ok(&app, "GET", NOTIFY, t, None, 200).await;
+    assert_eq!(saved["lineworks_channel_ids"], json!([]));
+
+    // 管理者だけ・自分の会社の宛先だけ
+    assert_eq!(
+        test_notify(&app, t, "viewer", &[channel], &[]).await.status,
+        403
+    );
+    assert_eq!(
+        test_notify(&app, t, "admin", &[other_channel], &[])
+            .await
+            .status,
+        400
+    );
+    assert!(take().is_empty());
+    let broken = build(broken_client().await);
+    assert_eq!(
+        test_notify(&broken, t, "admin", &[channel], &[])
+            .await
+            .status,
+        500
+    );
+    assert_logs_clean(&app, &[t.to_string(), "試験".into()]);
 }
 
 async fn set_notify(app: &App, t: Uuid, channels: &[Uuid], recipients: &[Uuid]) -> u16 {
@@ -1249,8 +1339,9 @@ async fn new_vehicles_are_notified_once() {
     assert_eq!(sent[0]["channel_id"], json!(channel));
     assert_eq!(
         sent[0]["text"],
-        "新しい車両が登録されました。\n登録番号: 試験 100 あ 1\n車体の形状: トラクタ\n車名: 試験車\n\
-         登録年月日: 2026-12-01\n\n書類がそろったら「受付完了」を押してください。\n\
+        "【新しい車両が登録されました】\n登録番号　：試験100あ1\n登録年月日：2026-12-01\n\
+         車体の形状：トラクタ\n用途　　　：貨物\n区分　　　：事業用\n車名　　　：試験車\n\
+         使用者　　：試験運輸\n所有者　　：試験運輸\nデジタコ　：未登録\n\
          https://maintenance.ippoan.org/new-vehicles"
     );
 
@@ -1403,6 +1494,79 @@ async fn new_vehicles_list_and_marks() {
     let others = ok(&app, "GET", NEW_VEHICLES, other, None, 200).await;
     assert_eq!(others.as_array().unwrap().len(), 1);
     assert!(others[0]["accepted_at"].is_null());
+}
+
+#[tokio::test]
+async fn daily_pending_list() {
+    use carins::maintenance::new_vehicle_notify::{send_daily, Counts};
+    let app = app().await;
+    let t = tenant().await;
+    let silent = tenant().await;
+    let done = tenant().await;
+    let (channel, person, _) = destinations(t).await;
+    let (done_channel, _, _) = destinations(done).await;
+    // 会社は全部を回るので、ほかのテストの会社へ送った分は見ない
+    let take = || {
+        let mine = [json!(channel), json!(person), json!(done_channel)];
+        let mut sent = std::mem::take(&mut *app.lineworks.sent.lock().unwrap());
+        sent.retain(|s| mine.contains(&s["channel_id"]) || mine.contains(&s["recipient_id"]));
+        sent
+    };
+    // 通知先を決める前に取り込んだ車両も、残っていれば出す
+    registered(&app, t, "500000000001", "D-1", "11").await;
+    registered(&app, t, "500000000002", "D-2", "12").await;
+    registered(&app, silent, "500000000003", "D-3", "11").await;
+    registered(&app, done, "500000000004", "D-4", "11").await;
+    assert_eq!(set_notify(&app, t, &[channel], &[person]).await, 204);
+    assert_eq!(set_notify(&app, done, &[done_channel], &[]).await, 204);
+    let accept = json!({"accepted": true});
+    assert_eq!(
+        mark_as(&app, t, "D-2", "a@example.com", accept.clone()).await,
+        204
+    );
+    assert_eq!(
+        mark_as(&app, done, "D-4", "a@example.com", accept).await,
+        204
+    );
+
+    // 通知先の全部へ 1 通ずつ。通知先の無い会社・残りの無い会社には送らない
+    assert!(send_daily(&app.state).await.sent >= 2);
+    let got = take();
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0]["channel_id"], json!(channel));
+    assert_eq!(got[1]["recipient_id"], json!(person));
+    let text = got[0]["text"].as_str().unwrap();
+    assert!(text
+        .starts_with("【受付がまだの車両 1/1】\n登録番号　：試験100あ1\n登録年月日：2026-11-01\n"));
+
+    // 片方に届かなくても、もう片方へは送る。失敗はログだけ
+    app.lineworks.fail_channels.store(true, Ordering::SeqCst);
+    assert!(send_daily(&app.state).await.failed >= 1);
+    assert_eq!(take().len(), 2);
+    assert!(app
+        .logs()
+        .contains(&"carins: new-vehicle pending failed: lineworks (status 404)".to_owned()));
+
+    // DB の失敗・binding が無いとき。会社の一覧は読めるが車両を読めないロールなら、会社ごとに失敗を数える
+    let broken = build(broken_client().await);
+    assert_eq!(send_daily(&broken.state).await, Counts::default());
+    assert!(broken.logs()[0].starts_with("carins: new-vehicle daily tenants failed: db ("));
+    let su = admin().await;
+    let denied = build(client_as(NO_INSPECTION_ROLE).await);
+    su.batch_execute(&format!(
+        "GRANT SELECT ON alc_api.tenants TO {NO_INSPECTION_ROLE};
+         REVOKE SELECT ON alc_api.maintenance_new_vehicle_notify FROM {NO_INSPECTION_ROLE};"
+    ))
+    .await
+    .unwrap();
+    let counts = send_daily(&denied.state).await;
+    assert_eq!(counts.sent, 0);
+    assert!(counts.failed >= 3);
+    assert_logs_clean(&denied, &[t.to_string()]);
+    let mut state = app.state.clone();
+    state.lineworks = None;
+    assert_eq!(send_daily(&state).await, Counts::default());
+    assert_logs_clean(&app, &[t.to_string(), "試験".into()]);
 }
 
 #[tokio::test]

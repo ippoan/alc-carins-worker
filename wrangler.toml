@@ -57,6 +57,12 @@ bucket_name = "alc-face-photos"
 binding = "ALC_LINEWORKS"
 service = "alc-lineworks"
 
+# 定時実行 (src/lib.rs の scheduled)。毎日 22:00 UTC = 07:00 日本時間に、受付がまだの新規登録車両を LINE WORKS へ送る
+# (crates/carins の new_vehicle_notify::DAILY_CRON と揃える)。本番だけ: triggers は env に継承されるので、env.staging /
+# env.local では crons = [] で止める (scripts/check-exposure.sh が検査する)
+[triggers]
+crons = ["0 22 * * *"]
+
 # staging: DB は ippoan/alc-vein-worker の staging と同じもの (Workers VPC の binding CARINS_DB_VPC から
 # 既存の Tunnel 経由で PgBouncer へ繋ぐ。src/db.rs)。Hyperdrive は通さない。
 [env.staging]
@@ -73,6 +79,9 @@ binding = "CF_VERSION_METADATA"
 # Worker の実行場所を staging の DB の近くに寄せる (ippoan/alc-vein-worker の staging と同じ region)
 [env.staging.placement]
 region = "aws:ap-northeast-3"
+
+[env.staging.triggers]
+crons = []
 
 # staging の DB への口 (vein / lineworks / trouble の staging と同じ VPC Service を共有)。本番 (トップレベル) には置かない
 # (scripts/check-exposure.sh が検査)
@@ -104,3 +113,6 @@ service = "alc-lineworks-staging"
 name = "alc-carins-local"
 workers_dev = false
 preview_urls = false
+
+[env.local.triggers]
+crons = []

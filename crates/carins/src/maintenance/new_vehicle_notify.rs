@@ -5,8 +5,8 @@
 //! - `PUT /maintenance/new-vehicle-notify` — `{lineworks_channel_ids, notify_recipient_ids}` (全部を置き換える)。
 //!   どちらも空なら送らない。204。**管理者だけ** (403)。自分の会社に無い・使えない宛先が 1 つでもあれば 400 で何も変えない
 //!
-//! もう 1 つ、平日 (土日と祝日を除く) の朝 7 時 (日本時間、[`DAILY_CRON`]) に、受付完了も除外もしていない車両を同じ通知先へ 1 台 1 通で送る
-//! ([`send_daily`])。残りが無い会社・通知先の無い会社には送らない。`notify_from` は見ない (残っているものを全部出す)。
+//! もう 1 つ、平日 (土日と祝日を除く) の朝 7 時 (日本時間、[`DAILY_CRON`]) に、受付完了も除外もしていない車両を同じ通知先へ 1 台 1 通で送り、
+//! 最後にまとめを 1 通送る ([`send_daily`])。残りが無い会社・通知先の無い会社には送らない。`notify_from` は見ない (残っているものを全部出す)。
 //! 送れなくても送り直さない (次の平日の朝に出る)。
 //!
 //! - `POST /maintenance/new-vehicle-notify/test` — 本文は PUT と同じ。保存せずに、その宛先へ毎朝と同じ中身をいま送る
@@ -348,28 +348,40 @@ async fn notify_all(state: &AppState, pg: &mut PgClient, tenant_id: Uuid) -> Res
 /// 毎朝の分の定時実行 (毎日 22:00 UTC = 07:00 日本時間。休みの日は [`send_daily`] が送らない)。wrangler.toml の `[triggers]` と揃える
 pub const DAILY_CRON: &str = "0 22 * * *";
 
-/// 1 回に送る台数の上限 (1 台 1 通)。超えた分は台数だけの 1 通にする
+/// 1 回に送る台数の上限 (1 台 1 通)。超えた分は最後のまとめに台数だけを書く
 const PENDING_MAX: usize = 20;
 
-/// 受付完了も除外もしていない車両の本文 (1 台 1 通)
+/// 受付完了も除外もしていない車両の本文 (1 台 1 通と、最後にまとめ)。残りが無ければ空
 pub fn pending_messages(heading: &str, items: &[ListItem]) -> Vec<String> {
     let pending: Vec<&ListItem> = items
         .iter()
         .filter(|i| i.vehicle.accepted_at.is_none() && i.vehicle.excluded_at.is_none())
         .collect();
     let total = pending.len();
+    if total == 0 {
+        return Vec::new();
+    }
     let mut out: Vec<String> = pending
         .iter()
         .take(PENDING_MAX)
         .enumerate()
         .map(|(n, i)| message(&format!("{heading} {}/{total}", n + 1), i))
         .collect();
-    if total > PENDING_MAX {
-        out.push(format!(
-            "【{heading}】\nほかに {} 台あります。\n{PAGE_URL}",
-            total - PENDING_MAX
-        ));
+    let mut summary = format!("【{heading} まとめ】\n全部で {total} 台\n");
+    for (n, i) in pending.iter().take(PENDING_MAX).enumerate() {
+        let v = &i.vehicle;
+        let parts = [
+            plate_key(&v.registration_number),
+            v.car_shape.clone(),
+            v.private_business.clone(),
+        ];
+        let parts: Vec<String> = parts.into_iter().filter(|p| !p.is_empty()).collect();
+        summary.push_str(&format!("{}. {}\n", n + 1, parts.join("　")));
     }
+    if total > PENDING_MAX {
+        summary.push_str(&format!("ほかに {} 台あります。\n", total - PENDING_MAX));
+    }
+    out.push(summary + PAGE_URL);
     out
 }
 
@@ -630,7 +642,17 @@ mod tests {
                 item("５", false, false, None),
             ],
         );
-        assert_eq!(got.len(), 3);
+        assert_eq!(got.len(), 4);
+        assert_eq!(
+            got[3],
+            "【見出し まとめ】\n\
+             全部で 3 台\n\
+             1. 試験100か3　トラクタ　事業用\n\
+             2. 試験100か4　トラクタ　事業用\n\
+             3. 試験100か5　トラクタ　事業用\n\
+             https://maintenance.ippoan.org/new-vehicles"
+        );
+        assert!(pending_messages("見出し", &[item("１", true, false, None)]).is_empty());
         assert_eq!(
             got[0],
             "【見出し 1/3】\n\
@@ -651,6 +673,9 @@ mod tests {
         let many: Vec<_> = (0..25).map(|_| item("６", false, false, None)).collect();
         let got = pending_messages("見出し", &many);
         assert_eq!(got.len(), PENDING_MAX + 1);
-        assert!(got[PENDING_MAX].contains("ほかに 5 台あります。"));
+        assert!(got[PENDING_MAX].contains("全部で 25 台\n"));
+        assert!(got[PENDING_MAX].contains("\n20. 試験100か6"));
+        assert!(!got[PENDING_MAX].contains("\n21. "));
+        assert!(got[PENDING_MAX].contains("\nほかに 5 台あります。\n"));
     }
 }

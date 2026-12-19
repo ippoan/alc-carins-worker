@@ -1217,14 +1217,14 @@ async fn notify_test_sends_the_real_tables() {
         .unwrap()
         .contains("受付がまだの車両はありません"));
 
-    // 残っている車両を 1 台 1 通で、宛先の全部へ。保存はしない
+    // 残っている車両を 1 台 1 通と最後のまとめで、宛先の全部へ。保存はしない
     registered(&app, t, "600000000001", "T-1", "11").await;
     registered(&app, t, "600000000002", "T-2", "12").await;
     app.lineworks.fail_channels.store(true, Ordering::SeqCst);
     let got = test_notify(&app, t, "admin", &[channel], &[person]).await;
-    assert_eq!(got.json(), json!({"sent": 2, "failed": 2}));
+    assert_eq!(got.json(), json!({"sent": 3, "failed": 3}));
     let sent = take();
-    assert_eq!(sent.len(), 4);
+    assert_eq!(sent.len(), 6);
     let text = sent[0]["text"].as_str().unwrap();
     assert!(text.starts_with("【テスト：受付がまだの車両 1/2】\n登録番号　：試験100あ1\n"));
     let saved = ok(&app, "GET", NOTIFY, t, None, 200).await;
@@ -1545,20 +1545,24 @@ async fn daily_pending_list() {
     }
     assert!(take().is_empty());
 
-    // 通知先の全部へ 1 通ずつ。通知先の無い会社・残りの無い会社には送らない
-    assert!(send_daily(&app.state, monday).await.sent >= 2);
+    // 通知先の全部へ 1 台 1 通とまとめ。通知先の無い会社・残りの無い会社には送らない
+    assert!(send_daily(&app.state, monday).await.sent >= 4);
     let got = take();
-    assert_eq!(got.len(), 2);
-    assert_eq!(got[0]["channel_id"], json!(channel));
-    assert_eq!(got[1]["recipient_id"], json!(person));
+    assert_eq!(got.len(), 4);
+    assert!(got[..2].iter().all(|s| s["channel_id"] == json!(channel)));
+    assert!(got[2..].iter().all(|s| s["recipient_id"] == json!(person)));
+    assert!(got[1]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("【受付がまだの車両 まとめ】\n全部で 1 台\n"));
     let text = got[0]["text"].as_str().unwrap();
     assert!(text
         .starts_with("【受付がまだの車両 1/1】\n登録番号　：試験100あ1\n登録年月日：2026-11-01\n"));
 
     // 片方に届かなくても、もう片方へは送る。失敗はログだけ
     app.lineworks.fail_channels.store(true, Ordering::SeqCst);
-    assert!(send_daily(&app.state, monday).await.failed >= 1);
-    assert_eq!(take().len(), 2);
+    assert!(send_daily(&app.state, monday).await.failed >= 2);
+    assert_eq!(take().len(), 4);
     assert!(app
         .logs()
         .contains(&"carins: new-vehicle pending failed: lineworks (status 404)".to_owned()));

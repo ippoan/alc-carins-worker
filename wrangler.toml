@@ -51,6 +51,12 @@ bucket_name = "carins-files"
 binding = "MAINTENANCE_R2"
 bucket_name = "alc-face-photos"
 
+# 新しい車両の通知は ippoan/alc-lineworks-worker を Service Binding で呼ぶ (src/lineworks.rs。Bot の秘密値はこの Worker に
+# 来ない)。binding は env に継承されないので、staging は下で staging の Worker を指す
+[[services]]
+binding = "ALC_LINEWORKS"
+service = "alc-lineworks"
+
 # staging: DB は ippoan/alc-vein-worker の staging と同じもの (Workers VPC の binding CARINS_DB_VPC から
 # 既存の Tunnel 経由で PgBouncer へ繋ぐ。src/db.rs)。Hyperdrive は通さない。
 [env.staging]
@@ -85,6 +91,12 @@ bucket_name = "carins-files-staging"
 [[env.staging.r2_buckets]]
 binding = "MAINTENANCE_R2"
 bucket_name = "alc-face-photos-staging"
+
+# staging の Service Binding は staging の Worker を指す (本番を指すと staging から本番の LINE WORKS に届く。
+# scripts/check-exposure.sh が検査)
+[[env.staging.services]]
+binding = "ALC_LINEWORKS"
+service = "alc-lineworks-staging"
 
 # ローカル (`wrangler dev --env local`) 専用。deploy しない。
 # binding を持たない (binding は env に継承されない) ので、src/db.rs は文字列 DATABASE_URL の段で繋ぐ

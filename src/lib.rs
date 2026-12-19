@@ -11,6 +11,7 @@
 #![cfg(target_arch = "wasm32")]
 
 mod db;
+mod lineworks;
 mod r2;
 mod tcp;
 
@@ -18,12 +19,14 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{HeaderValue, Response, StatusCode};
+use carins::lineworks::SharedLineworks;
 use carins::store::SharedStore;
 use carins::{router, AppState, LogSink};
 use futures_util::lock::Mutex;
 use tower_service::Service;
 use worker::{console_error, event, Context, Env, HttpRequest, Result, WorkerVersionMetadata};
 
+use crate::lineworks::LineworksBinding;
 use crate::r2::R2Store;
 
 /// 車検証のファイルの R2 の binding (wrangler.toml の `[[r2_buckets]]`。本番と staging で別の bucket)。
@@ -31,6 +34,8 @@ use crate::r2::R2Store;
 const CARINS_R2_BINDING: &str = "CARINS_R2";
 /// 整備記録の添付の R2 の binding。無ければ添付の口だけが 503 (rust の storage 無しと同じ)
 const MAINTENANCE_R2_BINDING: &str = "MAINTENANCE_R2";
+/// alc-lineworks-worker の Service Binding。無ければ新しい車両の通知を送らない
+const ALC_LINEWORKS_BINDING: &str = "ALC_LINEWORKS";
 
 fn store(env: &Env, binding: &str) -> Option<SharedStore> {
     env.bucket(binding)
@@ -73,6 +78,10 @@ async fn fetch(req: HttpRequest, env: Env, _ctx: Context) -> Result<Response<Bod
         log: log_sink(),
         carins_files: store(&env, CARINS_R2_BINDING),
         maintenance_files: store(&env, MAINTENANCE_R2_BINDING),
+        lineworks: env
+            .service(ALC_LINEWORKS_BINDING)
+            .ok()
+            .map(|f| Arc::new(LineworksBinding::new(f)) as SharedLineworks),
     };
     let mut resp = match router().with_state(state).call(req).await {
         Ok(r) => r,

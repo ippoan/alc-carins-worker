@@ -18,6 +18,7 @@ use alc_worker_db::PgClient;
 use axum::body::Body;
 use axum::http::{HeaderMap, Request};
 use axum::Router;
+use carins::lineworks::{Lineworks, SharedLineworks, Unreachable};
 use carins::store::{FileStore, SharedStore, StoreError};
 use carins::{router, AppState};
 use futures_util::future::BoxFuture;
@@ -54,6 +55,7 @@ pub const TABLES: &[&str] = &[
     "maintenance_records",
     "maintenance_files",
     "maintenance_new_vehicles",
+    "maintenance_new_vehicle_notify",
 ];
 
 fn migrations_dir() -> std::path::PathBuf {
@@ -212,7 +214,13 @@ async fn migrate(su: &Client) {
            RETURN NEW;
          END $$;
          CREATE TRIGGER carins_test_race BEFORE INSERT OR UPDATE ON alc_api.maintenance_vehicles
-         FOR EACH ROW EXECUTE FUNCTION alc_api.carins_test_race();",
+         FOR EACH ROW EXECUTE FUNCTION alc_api.carins_test_race();
+         -- 同時に走った別の取り込みが先に知らせた (印を付けられない = 0 行) 車両
+         CREATE FUNCTION alc_api.carins_test_claim_race() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RETURN NULL; END $$;
+         CREATE TRIGGER carins_test_claim_race BEFORE INSERT ON alc_api.maintenance_new_vehicles
+         FOR EACH ROW WHEN (NEW.car_id LIKE 'RACE-NONE%')
+         EXECUTE FUNCTION alc_api.carins_test_claim_race();",
     )
     .await
     .unwrap();
@@ -286,6 +294,9 @@ pub struct App {
     pub carins: Arc<MockStore>,
     /// 整備記録の添付の R2 (`MAINTENANCE_R2`) の代わり
     pub maintenance: Arc<MockStore>,
+    /// alc-lineworks-worker (`ALC_LINEWORKS`) の代わり
+    pub lineworks: Arc<MockLineworks>,
+    pub state: AppState,
 }
 
 impl App {
@@ -363,6 +374,23 @@ impl FileStore for MockStore {
     }
 }
 
+/// alc-lineworks-worker の代わり。送られた本文を残し、`reply` を返す
+pub struct MockLineworks {
+    pub sent: StdMutex<Vec<serde_json::Value>>,
+    pub reply: StdMutex<Result<u16, Unreachable>>,
+}
+
+impl Lineworks for MockLineworks {
+    fn send(&self, body: String) -> BoxFuture<'_, Result<u16, Unreachable>> {
+        self.sent
+            .lock()
+            .unwrap()
+            .push(serde_json::from_str(&body).unwrap());
+        let reply = *self.reply.lock().unwrap();
+        Box::pin(async move { reply })
+    }
+}
+
 /// worker の src/lib.rs と同じ組み立て (R2 はモック)
 pub fn build(pg: PgClient) -> App {
     build_with(pg, true, true)
@@ -374,17 +402,24 @@ pub fn build_with(pg: PgClient, carins: bool, maintenance: bool) -> App {
     let sink = logs.clone();
     let carins_store = Arc::new(MockStore::default());
     let maintenance_store = Arc::new(MockStore::default());
+    let lineworks = Arc::new(MockLineworks {
+        sent: StdMutex::new(Vec::new()),
+        reply: StdMutex::new(Ok(200)),
+    });
     let state = AppState {
         pg: Arc::new(Mutex::new(pg)),
         log: Arc::new(move |m: &str| sink.lock().unwrap().push(m.to_owned())),
         carins_files: carins.then(|| carins_store.clone() as SharedStore),
         maintenance_files: maintenance.then(|| maintenance_store.clone() as SharedStore),
+        lineworks: Some(lineworks.clone() as SharedLineworks),
     };
     App {
-        router: router().with_state(state),
+        router: router().with_state(state.clone()),
         logs,
         carins: carins_store,
         maintenance: maintenance_store,
+        lineworks,
+        state,
     }
 }
 

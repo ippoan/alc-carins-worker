@@ -20,7 +20,7 @@
 #   - env 配下 (env.staging を含む) の r2_buckets が本番の bucket (トップレベルの r2_buckets の bucket_name) を指さない
 #     (本番のファイルを読み書きする)
 #   - env 配下 (env.staging を含む) の services が本番の Worker (トップレベルの services の service) を指さない
-#     (いまは Service Binding を持たない。足したときに staging から本番の Worker へ届かないように)
+#     (staging から本番の LINE WORKS へ届かないように)
 # 違えば exit 1。CI で毎回走らせる。陰性対照は scripts/check-exposure-test.sh。
 #
 #   bash scripts/check-exposure.sh [wrangler.toml]

@@ -60,6 +60,14 @@ path = "crates/carins/src/maintenance/records.rs"
 [[files]]
 path = "crates/carins/src/maintenance/files.rs"
 
+# LINE WORKS への送信 (宛先ごとの本文・失敗の語。binding はモック)
+[[files]]
+path = "crates/carins/src/lineworks.rs"
+
+# 新しく登録された車両の通知 (通知先の設定・対象の選び方・送り直し)
+[[files]]
+path = "crates/carins/src/maintenance/new_vehicle_notify.rs"
+
 # 新しく登録された車両 (対象の選び方・受付完了と除外の印)
 [[files]]
 path = "crates/carins/src/maintenance/new_vehicles.rs"

@@ -40,7 +40,8 @@ pub mod sql {
             ci."ReggrantdateE", ci."ReggrantdateY", ci."ReggrantdateM", ci."ReggrantdateD",
             ci."GrantdateE", ci."GrantdateY", ci."GrantdateM", ci."GrantdateD",
             nv.accepted_at, nv.accepted_by, nv.excluded_at, nv.excluded_by,
-            ci."CarShape", ci."Use", ci."PrivateBusiness"
+            ci."CarShape", ci."Use", ci."PrivateBusiness",
+            ci.created_at, nv.notified_at IS NOT NULL
         FROM alc_api.car_inspection ci
         LEFT JOIN alc_api.maintenance_new_vehicles nv
           ON nv.tenant_id = ci.tenant_id AND nv.car_id = ci."CarId"
@@ -89,6 +90,10 @@ pub struct NewVehicle {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Certificate {
     pub granted: Option<NaiveDate>,
+    /// 取り込んだ日時 (同じ車検証を取り込み直しても変わらない)
+    pub imported_at: DateTime<Utc>,
+    /// この車両を LINE WORKS で知らせたか ([`crate::maintenance::new_vehicle_notify`])
+    pub notified: bool,
     pub vehicle: NewVehicle,
 }
 
@@ -136,6 +141,8 @@ pub async fn certificates(pg: &mut PgClient, tenant_id: Uuid) -> Result<Vec<Cert
                 .iter()
                 .map(|r| Certificate {
                     granted: grant_date(r.get(7), r.get(8), r.get(9), r.get(10)),
+                    imported_at: r.get(18),
+                    notified: r.get(19),
                     vehicle: NewVehicle {
                         car_id: r.get(0),
                         registration_number: r.get(1),
@@ -245,6 +252,8 @@ mod tests {
     ) -> Certificate {
         Certificate {
             granted,
+            imported_at: DateTime::UNIX_EPOCH,
+            notified: false,
             vehicle: NewVehicle {
                 car_id: car_id.into(),
                 registration_number: no.into(),

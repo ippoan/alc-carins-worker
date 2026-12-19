@@ -39,7 +39,8 @@ pub mod sql {
     pub const ROWS: &str = r#"SELECT ci."CarId", ci."EntryNoCarNo", ci."CarName",
             ci."ReggrantdateE", ci."ReggrantdateY", ci."ReggrantdateM", ci."ReggrantdateD",
             ci."GrantdateE", ci."GrantdateY", ci."GrantdateM", ci."GrantdateD",
-            nv.accepted_at, nv.accepted_by, nv.excluded_at, nv.excluded_by
+            nv.accepted_at, nv.accepted_by, nv.excluded_at, nv.excluded_by,
+            ci."CarShape", ci."Use", ci."PrivateBusiness"
         FROM alc_api.car_inspection ci
         LEFT JOIN alc_api.maintenance_new_vehicles nv
           ON nv.tenant_id = ci.tenant_id AND nv.car_id = ci."CarId"
@@ -64,12 +65,18 @@ pub mod sql {
                 THEN nv.excluded_by ELSE EXCLUDED.excluded_by END"#;
 }
 
-/// 車両 1 台。登録番号と車名は、交付日の最も新しい車検証のもの
+/// 車両 1 台。登録番号・車名・形状などは、交付日の最も新しい車検証のもの
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct NewVehicle {
     pub car_id: String,
     pub registration_number: String,
     pub car_name: String,
+    /// 車体の形状 (トラクタ・セミトレーラ・ダンプなど。車検証の値のまま)
+    pub car_shape: String,
+    /// 用途 (貨物・特種・乗用など)
+    pub car_use: String,
+    /// 自家用・事業用の別
+    pub private_business: String,
     /// 登録年月日。一覧では最も古い車検証のもので、必ず在る
     pub registered_on: Option<NaiveDate>,
     pub accepted_at: Option<DateTime<Utc>>,
@@ -133,6 +140,9 @@ pub async fn certificates(pg: &mut PgClient, tenant_id: Uuid) -> Result<Vec<Cert
                         car_id: r.get(0),
                         registration_number: r.get(1),
                         car_name: r.get(2),
+                        car_shape: r.get(15),
+                        car_use: r.get(16),
+                        private_business: r.get(17),
                         registered_on: grant_date(r.get(3), r.get(4), r.get(5), r.get(6)),
                         accepted_at: r.get(11),
                         accepted_by: r.get(12),
@@ -239,6 +249,9 @@ mod tests {
                 car_id: car_id.into(),
                 registration_number: no.into(),
                 car_name: String::new(),
+                car_shape: String::new(),
+                car_use: String::new(),
+                private_business: String::new(),
                 registered_on: registered,
                 accepted_at: None,
                 accepted_by: None,

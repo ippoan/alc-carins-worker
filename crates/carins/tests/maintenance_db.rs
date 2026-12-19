@@ -1418,7 +1418,7 @@ async fn new_vehicles_list_and_marks() {
         "car_id": "NEW-1", "registration_number": "試験 100 あ 1", "car_name": "試験車",
         "car_shape": "トラクタ", "car_use": "貨物", "private_business": "事業用",
         "owner_name": "試験運輸", "user_name": "試験運輸", "registered_on": "2026-11-01", "accepted_at": null, "accepted_by": null,
-        "excluded_at": null, "excluded_by": null,
+        "excluded_at": null, "excluded_by": null, "finished_at": null, "finished_by": null,
         "dtako_registered": true, "dtako_last_at": "2026-12-18T15:37:00+09:00"
     });
     // 最後の 1 件だけを見る。別の会社のログは見ない
@@ -1668,6 +1668,14 @@ async fn db_failures_are_500_with_fixed_logs() {
             Some(json!({"accepted": true})),
         ),
         ("GET", NOTIFY.into(), None),
+        ("GET", DOCUMENTS.into(), None),
+        (
+            "PUT",
+            format!("{DOCUMENTS}/{id}"),
+            Some(json!({"car_id": "a"})),
+        ),
+        ("GET", format!("{DOCUMENTS}/{id}/download"), None),
+        ("DELETE", format!("{DOCUMENTS}/{id}"), None),
     ];
     let n = calls.len();
     for (method, uri, body) in calls {
@@ -1688,7 +1696,230 @@ async fn db_failures_are_500_with_fixed_logs() {
     )
     .await;
     assert_eq!(got.status, 500);
-    assert_eq!(app.logs().len(), n + 1);
+    assert_eq!(import(&app, t, "", b"%PDF-1").await.status, 500);
+    assert_eq!(app.logs().len(), n + 2);
     assert_logs_clean(&app, &[t.to_string(), id.to_string()]);
     assert!(app.logs().iter().all(|l| l.contains("failed: db (")));
+}
+
+const DOCUMENTS: &str = "/api/maintenance/new-vehicle-documents";
+
+/// PDF を取り込む。`query` は `?car_id=…` か空
+async fn import(app: &App, t: Uuid, query: &str, pdf: &[u8]) -> Got {
+    let body = multipart(Some("書類.pdf"), Some("application/pdf"), pdf);
+    upload(app, t, &format!("{DOCUMENTS}{query}"), body).await
+}
+
+/// 終了した車両の car_id
+async fn finished(app: &App, t: Uuid) -> Vec<String> {
+    let list = ok(app, "GET", NEW_VEHICLES, t, None, 200).await;
+    let mut ids: Vec<String> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|v| v["finished_at"].is_string())
+        .map(|v| v["car_id"].as_str().unwrap().to_owned())
+        .collect();
+    ids.sort();
+    ids
+}
+
+#[tokio::test]
+async fn documents_finish_the_vehicle_whose_number_is_read() {
+    let app = app().await;
+    let t = tenant().await;
+    let other = tenant().await;
+    registered(&app, t, "700000000001", "DOC-1", "11").await;
+    registered(&app, other, "700000000002", "DOC-OTHER", "11").await;
+
+    // 番号が 1 つで、持つ車両が 1 台 → 付いて終了になる
+    app.redact.reads(&["試験 １００ あ ・・-１"]);
+    let got = import(&app, t, "", b"%PDF-1 a").await;
+    assert_eq!(got.status, 201);
+    let doc = got.json();
+    assert_eq!(
+        keys(&doc),
+        [
+            "car_id",
+            "created_at",
+            "filename",
+            "id",
+            "read_numbers",
+            "uploaded_by"
+        ]
+    );
+    assert_eq!(doc["car_id"], "DOC-1");
+    assert_eq!(doc["filename"], "書類.pdf");
+    assert_eq!(doc["read_numbers"], json!(["試験 １００ あ ・・-１"]));
+    assert_eq!(finished(&app, t).await, ["DOC-1"]);
+    let id = doc["id"].as_str().unwrap();
+    let key = format!("{t}/maintenance/new-vehicles/{id}.pdf");
+    assert_eq!(
+        app.maintenance.object(&key),
+        Some((b"%PDF-1 a".to_vec(), "application/pdf".into()))
+    );
+
+    // 同じ PDF は 409 (読まない・置かない)。別の会社なら取り込める
+    assert_eq!(import(&app, t, "", b"%PDF-1 a").await.status, 409);
+    assert_eq!(app.redact.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(app.maintenance.keys().len(), 1);
+    let theirs = import(&app, other, "", b"%PDF-1 a").await;
+    assert_eq!(theirs.json()["car_id"], "DOC-OTHER");
+
+    // 一覧と本体は自分の会社のものだけ
+    let list = ok(&app, "GET", DOCUMENTS, t, None, 200).await;
+    assert_eq!(list, json!([doc]));
+    let uri = format!("{DOCUMENTS}/{id}");
+    let got = call(&app, "GET", &format!("{uri}/download"), Some(t), None).await;
+    assert_eq!((got.status, got.body), (200, b"%PDF-1 a".to_vec()));
+    assert_eq!(got.headers[header::CONTENT_TYPE], "application/pdf");
+    assert!(got.headers[header::CONTENT_DISPOSITION].to_str().is_ok());
+    for (method, uri) in [("GET", format!("{uri}/download")), ("DELETE", uri.clone())] {
+        assert_eq!(status(&app, method, &uri, other, None).await, 404);
+    }
+
+    // 終了は外せる。消しても終了の印は変わらず、同じ PDF をまた取り込める
+    let vehicle = format!("{NEW_VEHICLES}/DOC-1");
+    let undo = json!({"finished": false});
+    ok(&app, "PUT", &vehicle, t, Some(undo), 204).await;
+    assert!(finished(&app, t).await.is_empty());
+    ok(&app, "DELETE", &uri, t, None, 204).await;
+    assert_eq!(status(&app, "DELETE", &uri, t, None).await, 404);
+    assert_eq!(ok(&app, "GET", DOCUMENTS, t, None, 200).await, json!([]));
+    let query = "?car_id=DOC-1";
+    let again = import(&app, t, query, b"%PDF-1 a").await;
+    assert_eq!(again.status, 201);
+    // 車両を選んだときは読まない (2 回 = 最初と別の会社)
+    assert!(again.json()["read_numbers"].is_null());
+    assert_eq!(app.redact.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(finished(&app, t).await, ["DOC-1"]);
+    assert_logs_clean(&app, &[t.to_string(), "試験".into(), "書類".into()]);
+    assert!(app.logs().is_empty());
+}
+
+#[tokio::test]
+async fn undecided_documents_wait_for_a_person() {
+    let app = app().await;
+    let t = tenant().await;
+    registered(&app, t, "710000000001", "WAIT-1", "11").await;
+
+    // 読めない 4 通り (RPC の失敗・エラーの応答・形が違う・binding が無い) は、番号なしで残る
+    let mut no_binding = app.state.clone();
+    no_binding.redact = None;
+    let got = carins::maintenance::new_vehicle_documents::ingest(
+        &no_binding,
+        t,
+        None,
+        "a.pdf".into(),
+        b"%PDF-none".to_vec(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!((got.car_id, got.read_numbers), (None, None));
+    let replies = [
+        Err(carins::lineworks::Unreachable("rpc")),
+        Ok((502, "{}".to_owned())),
+        Ok((200, "{}".to_owned())),
+    ];
+    for (i, reply) in replies.into_iter().enumerate() {
+        *app.redact.reply.lock().unwrap() = reply;
+        let got = import(&app, t, "", format!("%PDF-{i}").as_bytes()).await;
+        assert_eq!(got.status, 201);
+        let doc = got.json();
+        assert!(doc["car_id"].is_null() && doc["read_numbers"].is_null());
+    }
+    let failed = |why: &str| format!("carins: new-vehicle document read failed: redact ({why})");
+    assert_eq!(
+        app.logs(),
+        ["no binding", "rpc", "status 502", "body"].map(failed)
+    );
+
+    // 番号は読めたが、持つ車両が無い
+    app.redact.reads(&["試験 100 あ 2"]);
+    let doc = import(&app, t, "", b"%PDF-other").await.json();
+    assert!(doc["car_id"].is_null());
+    assert_eq!(doc["read_numbers"], json!(["試験 100 あ 2"]));
+    assert!(finished(&app, t).await.is_empty());
+
+    // 人が車両を選ぶと付いて終了になる
+    let uri = format!("{DOCUMENTS}/{}", doc["id"].as_str().unwrap());
+    let to = |car_id: &str| json!({ "car_id": car_id });
+    assert_eq!(status(&app, "PUT", &uri, t, Some(to("NONE"))).await, 404);
+    let none = format!("{DOCUMENTS}/{}", Uuid::new_v4());
+    assert_eq!(status(&app, "PUT", &none, t, Some(to("WAIT-1"))).await, 404);
+    assert!(finished(&app, t).await.is_empty());
+    assert_eq!(
+        put_as(&app, t, &uri, "a@example.com", "viewer", to("WAIT-1")).await,
+        204
+    );
+    assert_eq!(finished(&app, t).await, ["WAIT-1"]);
+    let list = ok(&app, "GET", DOCUMENTS, t, None, 200).await;
+    assert_eq!(list.as_array().unwrap().len(), 5);
+    assert_eq!(list[0]["car_id"], "WAIT-1");
+    let vehicles = ok(&app, "GET", NEW_VEHICLES, t, None, 200).await;
+    assert_eq!(vehicles[0]["finished_by"], "a@example.com");
+}
+
+#[tokio::test]
+async fn documents_are_refused() {
+    let app = app().await;
+    let t = tenant().await;
+    registered(&app, t, "720000000001", "BAD-1", "11").await;
+    assert_eq!(import(&app, t, "", b"JPEG").await.status, 415);
+    assert_eq!(import(&app, t, "?car_id=NONE", b"%PDF-1").await.status, 404);
+    let ct = format!("multipart/form-data; boundary={BOUNDARY}");
+    for body in [
+        b"broken".to_vec(),
+        format!("--{BOUNDARY}--\r\n").into_bytes(),
+    ] {
+        let got = call_raw(&app, "POST", DOCUMENTS, Some(t), Some(&ct), body).await;
+        assert_eq!(got.status, 400);
+    }
+    assert!(app.maintenance.keys().is_empty());
+
+    // R2 の失敗。行は作らない
+    app.maintenance.fail_put.store(true, Ordering::SeqCst);
+    let pick = "?car_id=BAD-1";
+    assert_eq!(import(&app, t, pick, b"%PDF-1").await.status, 500);
+    app.maintenance.fail_put.store(false, Ordering::SeqCst);
+    assert_eq!(ok(&app, "GET", DOCUMENTS, t, None, 200).await, json!([]));
+    let doc = import(&app, t, pick, b"%PDF-1").await.json();
+    let uri = format!("{DOCUMENTS}/{}/download", doc["id"].as_str().unwrap());
+    app.maintenance.fail_get.store(true, Ordering::SeqCst);
+    assert_eq!(status(&app, "GET", &uri, t, None).await, 500);
+
+    // R2 の binding が無い
+    let no_store = build_with(rt_client().await, true, false);
+    assert_eq!(import(&no_store, t, "", b"%PDF-2").await.status, 503);
+    assert_eq!(status(&no_store, "GET", &uri, t, None).await, 503);
+
+    // 行を作れない
+    let ro = build(client_as(READ_ONLY_ROLE).await);
+    assert_eq!(import(&ro, t, pick, b"%PDF-3").await.status, 500);
+    assert_eq!(
+        ro.logs(),
+        ["carins: new-vehicle document create failed: db (42501)"]
+    );
+}
+
+/// 同時に取り込んだ同じ PDF は、後から書いた方が 409
+#[tokio::test]
+async fn the_same_document_twice_at_once() {
+    let t = tenant().await;
+    let a = app().await;
+    let b = app().await;
+    registered(&a, t, "730000000001", "TWICE-1", "11").await;
+    // 2 つとも「まだ無い」を確かめた後に、そろって行を作らせる
+    let gate = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    for app in [&a, &b] {
+        *app.redact.gate.lock().unwrap() = Some(gate.clone());
+    }
+    let (x, y) = tokio::join!(
+        import(&a, t, "", b"%PDF-same"),
+        import(&b, t, "", b"%PDF-same")
+    );
+    let mut got = [x.status, y.status];
+    got.sort();
+    assert_eq!(got, [201, 409]);
 }

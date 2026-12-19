@@ -75,3 +75,11 @@ path = "crates/carins/src/maintenance/new_vehicle_notify.rs"
 # 新しく登録された車両 (対象の選び方・受付完了と除外の印)
 [[files]]
 path = "crates/carins/src/maintenance/new_vehicles.rs"
+
+# 書類の登録番号の読み取り (RPC はモック)
+[[files]]
+path = "crates/carins/src/redact.rs"
+
+# 新しく登録された車両の記入済み書類 (車両の決め方・取り込み・振り分け)
+[[files]]
+path = "crates/carins/src/maintenance/new_vehicle_documents.rs"

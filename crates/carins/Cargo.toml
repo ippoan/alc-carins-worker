@@ -22,6 +22,8 @@ pdf-extract = "=0.7.12"
 # 車検証の PDF の判定・管理番号・交付日 (rust と同じ正規表現)
 regex = "1"
 serde = { version = "1", features = ["derive"] }
+# 同じ書類を 2 回取り込まないための鍵 (tokio-postgres が使うのと同じ版)
+sha2 = { version = "0.11", default-features = false }
 serde_json = "1"
 # 型付きの文の型 (`Type`) と列の型 (uuid・timestamptz・date・jsonb)。接続は張らない
 # (wasm 用の feature `js` は直下の worker と alc-worker-db が付ける)

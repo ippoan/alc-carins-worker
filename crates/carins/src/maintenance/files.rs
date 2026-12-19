@@ -99,7 +99,7 @@ pub fn storage_key(tenant_id: Uuid, record_id: Uuid, file_uuid: Uuid, filename: 
 }
 
 /// `(stmt, $1)` で 1 行を引く文を流す小さな部品 (`$2` は tenant)
-async fn by_id<T: TxOutput>(
+pub(super) async fn by_id<T: TxOutput>(
     pg: &mut PgClient,
     tenant_id: Uuid,
     stmt: &'static str,

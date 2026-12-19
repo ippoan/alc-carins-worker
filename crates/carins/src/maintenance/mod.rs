@@ -7,13 +7,15 @@
 //! - [`categories`] — 整備カテゴリ (空なら既定の行を作る)
 //! - [`records`] — 整備記録 (CRUD・一覧の絞り込み)
 //! - [`files`] — 整備記録の添付 (R2 の binding `MAINTENANCE_R2`)
-//! - [`new_vehicles`] — 新しく登録された車両の一覧と、受付完了・除外の印 (rust には無い)
+//! - [`new_vehicles`] — 新しく登録された車両の一覧と、受付完了・除外・終了の印 (rust には無い)
+//! - [`new_vehicle_documents`] — 新しく登録された車両の記入済み書類 (PDF) の取り込み (rust には無い)
 //! - [`new_vehicle_notify`] — 新しく登録された車両の LINE WORKS への通知と、通知先の設定 (rust には無い)
 //!
 //! rust と同じく、WHERE に tenant_id を明示し、別の会社の車両・カテゴリ・記録を指す入力は先に確かめて弾く。
 
 pub mod categories;
 pub mod files;
+pub mod new_vehicle_documents;
 pub mod new_vehicle_notify;
 pub mod new_vehicles;
 pub mod records;
@@ -30,5 +32,6 @@ pub fn router() -> Router<AppState> {
         .merge(records::router())
         .merge(files::router())
         .merge(new_vehicles::router())
+        .merge(new_vehicle_documents::router())
         .merge(new_vehicle_notify::router())
 }

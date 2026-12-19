@@ -5,7 +5,7 @@
 //! - `PUT /maintenance/new-vehicle-notify` — `{lineworks_channel_ids, notify_recipient_ids}` (全部を置き換える)。
 //!   どちらも空なら送らない。204。**管理者だけ** (403)。自分の会社に無い・使えない宛先が 1 つでもあれば 400 で何も変えない
 //!
-//! もう 1 つ、平日 (土日と祝日を除く) の朝 7 時 (日本時間、[`DAILY_CRON`]) に、受付完了も除外もしていない車両を同じ通知先へ 1 台 1 通で送り、
+//! もう 1 つ、平日 (土日と祝日を除く) の朝 7 時 (日本時間、[`DAILY_CRON`]) に、受付完了も除外も終了もしていない車両を同じ通知先へ 1 台 1 通で送り、
 //! 最後にまとめを 1 通送る ([`send_daily`])。残りが無い会社・通知先の無い会社には送らない。`notify_from` は見ない (残っているものを全部出す)。
 //! 送れなくても送り直さない (次の平日の朝に出る)。
 //!
@@ -13,7 +13,7 @@
 //!   (残りが無ければ、無いことを知らせる 1 通)。200 `{sent, failed}` (通数)。管理者だけ・使えない宛先は 400
 //!
 //! 登録の知らせは、車検証の JSON を取り込んだ直後 ([`notify_new`]。`POST /files` から)。対象は、一覧に出る車両のうち、
-//! まだ知らせておらず、除外しておらず、最初の車検証を通知先を決めた後に取り込んだもの。
+//! まだ知らせておらず、除外も終了もしておらず、最初の車検証を通知先を決めた後に取り込んだもの。
 //!
 //! - 先に `notified_at` を付け、付けられた 1 人だけが送る (同時に取り込んでも 2 通にならない)。送れなければ外し、
 //!   次の車検証の取り込みで送り直す。付けた後に Worker が落ちると、その車両は知らされない (2 通送らない方を選ぶ)
@@ -267,8 +267,10 @@ pub fn unnotified(
 ) -> Vec<NewVehicle> {
     let mut skip: HashMap<String, bool> = HashMap::new();
     for c in &certs {
-        *skip.entry(c.vehicle.car_id.clone()).or_default() |=
-            c.notified || c.vehicle.excluded_at.is_some() || c.imported_at < notify_from;
+        *skip.entry(c.vehicle.car_id.clone()).or_default() |= c.notified
+            || c.vehicle.excluded_at.is_some()
+            || c.vehicle.finished_at.is_some()
+            || c.imported_at < notify_from;
     }
     let mut out = new_vehicles(certs, since);
     out.retain(|v| !skip[&v.car_id]);
@@ -351,11 +353,14 @@ pub const DAILY_CRON: &str = "0 22 * * *";
 /// 1 回に送る台数の上限 (1 台 1 通)。超えた分は最後のまとめに台数だけを書く
 const PENDING_MAX: usize = 20;
 
-/// 受付完了も除外もしていない車両の本文 (1 台 1 通と、最後にまとめ)。残りが無ければ空
+/// 受付完了も除外も終了もしていない車両の本文 (1 台 1 通と、最後にまとめ)。残りが無ければ空
 pub fn pending_messages(heading: &str, items: &[ListItem]) -> Vec<String> {
     let pending: Vec<&ListItem> = items
         .iter()
-        .filter(|i| i.vehicle.accepted_at.is_none() && i.vehicle.excluded_at.is_none())
+        .filter(|i| {
+            let v = &i.vehicle;
+            v.accepted_at.is_none() && v.excluded_at.is_none() && v.finished_at.is_none()
+        })
         .collect();
     let total = pending.len();
     if total == 0 {
@@ -590,6 +595,8 @@ mod tests {
                 accepted_by: None,
                 excluded_at: excluded.then(|| at(0)),
                 excluded_by: None,
+                finished_at: None,
+                finished_by: None,
             },
         };
         let got = unnotified(
@@ -628,6 +635,8 @@ mod tests {
                     accepted_by: None,
                     excluded_at: excluded.then_some(DateTime::UNIX_EPOCH),
                     excluded_by: None,
+                    finished_at: None,
+                    finished_by: None,
                 },
                 dtako_registered: dtako.is_some(),
                 dtako_last_at: dtako.flatten().map(str::to_owned),

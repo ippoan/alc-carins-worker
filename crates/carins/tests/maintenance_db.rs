@@ -1529,8 +1529,24 @@ async fn daily_pending_list() {
         204
     );
 
+    // 12/20 22:00 UTC = 12/21 (月) 7:00。日本時間で土曜・日曜・祝日 (文化の日) の朝は送らない
+    let at = |s: &str| {
+        s.parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap()
+            .timestamp_millis()
+    };
+    let monday = at("2026-12-20T22:00:00Z");
+    for off in [
+        "2026-12-18T22:00:00Z",
+        "2026-12-19T22:00:00Z",
+        "2026-11-02T22:00:00Z",
+    ] {
+        assert_eq!(send_daily(&app.state, at(off)).await, Counts::default());
+    }
+    assert!(take().is_empty());
+
     // 通知先の全部へ 1 通ずつ。通知先の無い会社・残りの無い会社には送らない
-    assert!(send_daily(&app.state).await.sent >= 2);
+    assert!(send_daily(&app.state, monday).await.sent >= 2);
     let got = take();
     assert_eq!(got.len(), 2);
     assert_eq!(got[0]["channel_id"], json!(channel));
@@ -1541,7 +1557,7 @@ async fn daily_pending_list() {
 
     // 片方に届かなくても、もう片方へは送る。失敗はログだけ
     app.lineworks.fail_channels.store(true, Ordering::SeqCst);
-    assert!(send_daily(&app.state).await.failed >= 1);
+    assert!(send_daily(&app.state, monday).await.failed >= 1);
     assert_eq!(take().len(), 2);
     assert!(app
         .logs()
@@ -1549,7 +1565,7 @@ async fn daily_pending_list() {
 
     // DB の失敗・binding が無いとき。会社の一覧は読めるが車両を読めないロールなら、会社ごとに失敗を数える
     let broken = build(broken_client().await);
-    assert_eq!(send_daily(&broken.state).await, Counts::default());
+    assert_eq!(send_daily(&broken.state, monday).await, Counts::default());
     assert!(broken.logs()[0].starts_with("carins: new-vehicle daily tenants failed: db ("));
     let su = admin().await;
     let denied = build(client_as(NO_INSPECTION_ROLE).await);
@@ -1559,13 +1575,13 @@ async fn daily_pending_list() {
     ))
     .await
     .unwrap();
-    let counts = send_daily(&denied.state).await;
+    let counts = send_daily(&denied.state, monday).await;
     assert_eq!(counts.sent, 0);
     assert!(counts.failed >= 3);
     assert_logs_clean(&denied, &[t.to_string()]);
     let mut state = app.state.clone();
     state.lineworks = None;
-    assert_eq!(send_daily(&state).await, Counts::default());
+    assert_eq!(send_daily(&state, monday).await, Counts::default());
     assert_logs_clean(&app, &[t.to_string(), "試験".into()]);
 }
 

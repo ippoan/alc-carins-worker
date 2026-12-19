@@ -5,6 +5,7 @@
 //! - [`car_inspections`] — 車検証の一覧 (現在・期限の近いもの・車両ごとの履歴)・分類の候補・期限の照合
 //! - [`plate_history`] — ナンバーの一連番号から、車両ごとのナンバーの移り変わり (ETC の引き継ぎの候補。nginx が device JWT で読む)
 //! - [`files`] — 車検証のファイル (登録・一覧・取り出し・R2 に在るかの確かめ)。登録した JSON / PDF は [`parse`] が読む
+//! - [`jp_holiday`] — 平日か (土日と祝日を除く。毎朝の通知が使う)
 //! - [`lineworks`] — LINE WORKS への送信 (ippoan/alc-lineworks-worker を呼ぶ)
 //! - [`nfc_tags`] — NFC タグと車検証の紐づけ
 //! - [`maintenance`] — 車両整備 (車両・カテゴリ・整備記録・添付)
@@ -19,6 +20,7 @@
 
 pub mod car_inspections;
 pub mod files;
+pub mod jp_holiday;
 pub mod lineworks;
 pub mod lookup;
 pub mod maintenance;

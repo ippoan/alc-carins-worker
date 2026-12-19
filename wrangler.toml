@@ -58,6 +58,7 @@ binding = "ALC_LINEWORKS"
 service = "alc-lineworks"
 
 # 定時実行 (src/lib.rs の scheduled)。毎日 22:00 UTC = 07:00 日本時間に、受付がまだの新規登録車両を LINE WORKS へ送る
+# (土日と祝日は動いても送らない。判定は crates/carins の jp_holiday)
 # (crates/carins の new_vehicle_notify::DAILY_CRON と揃える)。本番だけ: triggers は env に継承されるので、env.staging /
 # env.local では crons = [] で止める (scripts/check-exposure.sh が検査する)
 [triggers]

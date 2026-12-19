@@ -5,9 +5,9 @@
 //! - `PUT /maintenance/new-vehicle-notify` — `{lineworks_channel_ids, notify_recipient_ids}` (全部を置き換える)。
 //!   どちらも空なら送らない。204。**管理者だけ** (403)。自分の会社に無い・使えない宛先が 1 つでもあれば 400 で何も変えない
 //!
-//! もう 1 つ、毎朝 7 時 (日本時間、[`DAILY_CRON`]) に、受付完了も除外もしていない車両を同じ通知先へ 1 台 1 通で送る
+//! もう 1 つ、平日 (土日と祝日を除く) の朝 7 時 (日本時間、[`DAILY_CRON`]) に、受付完了も除外もしていない車両を同じ通知先へ 1 台 1 通で送る
 //! ([`send_daily`])。残りが無い会社・通知先の無い会社には送らない。`notify_from` は見ない (残っているものを全部出す)。
-//! 送れなくても送り直さない (次の朝に出る)。
+//! 送れなくても送り直さない (次の平日の朝に出る)。
 //!
 //! - `POST /maintenance/new-vehicle-notify/test` — 本文は PUT と同じ。保存せずに、その宛先へ毎朝と同じ中身をいま送る
 //!   (残りが無ければ、無いことを知らせる 1 通)。200 `{sent, failed}` (通数)。管理者だけ・使えない宛先は 400
@@ -30,12 +30,13 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::Error;
 use uuid::Uuid;
 
+use crate::jp_holiday::is_weekday;
 use crate::lineworks::{send, SharedLineworks, Target};
 use crate::maintenance::new_vehicles::{
     certificates, dtako_last, list, new_vehicles, plate_key, since, with_dtako, Certificate,
@@ -344,7 +345,7 @@ async fn notify_all(state: &AppState, pg: &mut PgClient, tenant_id: Uuid) -> Res
     Ok(())
 }
 
-/// 毎朝の一覧の定時実行 (22:00 UTC = 07:00 日本時間)。wrangler.toml の `[triggers]` と揃える
+/// 毎朝の分の定時実行 (毎日 22:00 UTC = 07:00 日本時間。休みの日は [`send_daily`] が送らない)。wrangler.toml の `[triggers]` と揃える
 pub const DAILY_CRON: &str = "0 22 * * *";
 
 /// 1 回に送る台数の上限 (1 台 1 通)。超えた分は台数だけの 1 通にする
@@ -402,9 +403,15 @@ async fn send_all(
     }
 }
 
-/// 毎朝の分を会社ごとに送る。1 社・1 宛先の失敗でほかを止めない (DB の失敗は 1 社で 1 と数える)
-pub async fn send_daily(state: &AppState) -> Counts {
+/// 毎朝の分を会社ごとに送る。`scheduled_ms` (予定の時刻、UNIX ミリ秒) が
+/// 日本時間で土日か祝日なら何もしない。1 社・1 宛先の失敗でほかを止めない (DB の失敗は 1 社で 1 と数える)
+pub async fn send_daily(state: &AppState, scheduled_ms: i64) -> Counts {
     let mut counts = Counts::default();
+    let today = DateTime::from_timestamp_millis(scheduled_ms)
+        .map(|t| (t + TimeDelta::hours(9)).date_naive());
+    if !today.is_some_and(is_weekday) {
+        return counts;
+    }
     let Some(lw) = &state.lineworks else {
         return counts;
     };

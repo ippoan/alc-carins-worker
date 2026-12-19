@@ -71,7 +71,7 @@ fn error_response(status: StatusCode, code: &str) -> Response<Body> {
     resp
 }
 
-/// 定時実行 (wrangler.toml の `[triggers]`、本番だけ)。毎朝 7 時 (日本時間) に、受付がまだの新規登録車両を LINE WORKS へ
+/// 定時実行 (wrangler.toml の `[triggers]`、本番だけ)。平日の朝 7 時 (日本時間) に、受付がまだの新規登録車両を LINE WORKS へ
 #[event(scheduled)]
 async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
     if event.cron() != DAILY_CRON {
@@ -85,7 +85,7 @@ async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
             return;
         }
     };
-    let counts = send_daily(&app_state(&env, pg)).await;
+    let counts = send_daily(&app_state(&env, pg), event.schedule() as i64).await;
     console_log!(
         "carins: new-vehicle daily sent {} failed {}",
         counts.sent,

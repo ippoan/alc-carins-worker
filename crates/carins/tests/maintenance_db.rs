@@ -1327,8 +1327,25 @@ async fn new_vehicles_list_and_marks() {
         "car_id": "NEW-1", "registration_number": "試験 100 あ 1", "car_name": "試験車",
         "car_shape": "トラクタ", "car_use": "貨物", "private_business": "事業用",
         "owner_name": "試験運輸", "user_name": "試験運輸", "registered_on": "2026-11-01", "accepted_at": null, "accepted_by": null,
-        "excluded_at": null, "excluded_by": null
+        "excluded_at": null, "excluded_by": null,
+        "dtako_registered": true, "dtako_last_at": "2026-12-18T15:37:00+09:00"
     });
+    // 最後の 1 件だけを見る。別の会社のログは見ない
+    for (tenant, at) in [
+        (t, "2026-12-17T09:00:00+09:00"),
+        (t, "2026-12-18T15:37:00+09:00"),
+        (other, "2026-12-19T00:00:00+09:00"),
+    ] {
+        admin()
+            .await
+            .execute(
+                "INSERT INTO alc_api.dtakologs (tenant_id, data_date_time, vehicle_cd, vehicle_name) \
+                     VALUES ($1, $2, 1, '試験100あ1')",
+                &[&tenant, &at],
+            )
+            .await
+            .unwrap();
+    }
     let list = ok(&app, "GET", NEW_VEHICLES, t, None, 200).await;
     assert_eq!(list.as_array().unwrap().len(), 2);
     assert_eq!(list[0]["car_id"], "NEW-2");

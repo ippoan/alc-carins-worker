@@ -5,6 +5,9 @@
 //! - `PUT /maintenance/new-vehicles/{car_id}` — `{accepted?, excluded?}` の印を付ける (`true`) / 外す (`false`)。
 //!   送らなかった印は変えない。204。車検証に無い車両は 404、どちらも無ければ 400
 //!
+//! 一覧には、デジタコの最終更新も付ける (dtako-scraper-relay が取り込む車両の現在地のログ `dtakologs` から。書くのは
+//! ippoan/alc-dtako-worker)。登録番号で突き合わせるので、同じ番号の車両がデジタコに無ければ `dtako_registered` が false。
+//!
 //! 受付完了 = 書類がそろった印。付けた日時と、付けた人 (auth-worker が渡すメール。無ければ null) を残す。
 //! 付いている印をもう一度付けても最初の日時のまま。外すと日時も消え、付け直すと新しい日時になる。
 //!
@@ -12,7 +15,7 @@
 //! 新しくなった車両は、前の車検証が在るので入らない。登録年月日の無い車検証 (軽自動車など) しか無い車両も入らない。
 //! 所有者と使用者は名前だけ返す。住所・車台番号は返さない。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use alc_core_wasm::{AuthUser, TenantId};
 use alc_worker_db::{PgClient, TxOutput};
@@ -26,6 +29,7 @@ use tokio_postgres::types::Type;
 use tokio_postgres::Error;
 use uuid::Uuid;
 
+use crate::maintenance::vehicles::normalize_registration_number;
 use crate::plate_history::grant_date;
 use crate::AppState;
 
@@ -48,6 +52,10 @@ pub mod sql {
           ON nv.tenant_id = ci.tenant_id AND nv.car_id = ci."CarId"
         WHERE ci.tenant_id = $1 AND ci."CarId" <> ''
         ORDER BY ci.created_at, ci.id"#;
+
+    /// デジタコの車両の名前 (登録番号) ごとの最後のデータの日時 (TEXT。どの行も `+09:00`)
+    pub const DTAKO_LAST: &str = "SELECT vehicle_name, max(data_date_time) \
+         FROM alc_api.dtakologs WHERE tenant_id = $1 GROUP BY vehicle_name";
 
     /// `$3` = 受付完了、`$4` = 除外 (NULL は変えない)、`$5` = 付けた人。車検証に無い車両なら 0 行
     pub const MARK: &str = r#"INSERT INTO alc_api.maintenance_new_vehicles AS nv
@@ -88,6 +96,49 @@ pub struct NewVehicle {
     pub accepted_by: Option<String>,
     pub excluded_at: Option<DateTime<Utc>>,
     pub excluded_by: Option<String>,
+}
+
+/// 一覧の 1 行
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ListItem {
+    #[serde(flatten)]
+    pub vehicle: NewVehicle,
+    pub dtako_registered: bool,
+    /// デジタコの最後のデータの日時 (RFC 3339)。登録だけで受信がまだなら null
+    pub dtako_last_at: Option<String>,
+}
+
+/// デジタコの取り込みが、受信の無い車両に入れる日時 (ippoan/alc-dtako-worker の `DEFAULT_DATA_DATE_TIME`)
+const DTAKO_NO_DATA: &str = "2020-01-01T00:00:00+09:00";
+
+/// 登録番号の突き合わせの形 (車検証は全角・空白入り、デジタコは半角・空白なし)
+pub fn plate_key(s: &str) -> String {
+    normalize_registration_number(s)
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '・')
+        .collect()
+}
+
+/// 車両にデジタコの最終更新を付ける。`dtako` は (名前, 日時)
+pub fn with_dtako(vehicles: Vec<NewVehicle>, dtako: Vec<(String, String)>) -> Vec<ListItem> {
+    let mut last: HashMap<String, String> = HashMap::new();
+    for (name, at) in dtako {
+        let newest = last.entry(plate_key(&name)).or_default();
+        if at > *newest {
+            *newest = at;
+        }
+    }
+    vehicles
+        .into_iter()
+        .map(|vehicle| {
+            let at = last.get(&plate_key(&vehicle.registration_number));
+            ListItem {
+                dtako_registered: at.is_some(),
+                dtako_last_at: at.filter(|a| *a != DTAKO_NO_DATA).cloned(),
+                vehicle,
+            }
+        })
+        .collect()
 }
 
 /// 車検証 1 枚 (読めない日付は None)。`vehicle.registered_on` はその 1 枚の登録年月日
@@ -176,6 +227,23 @@ pub async fn certificates(pg: &mut PgClient, tenant_id: Uuid) -> Result<Vec<Cert
     .await
 }
 
+async fn dtako_last(pg: &mut PgClient, tenant_id: Uuid) -> Result<Vec<(String, String)>, Error> {
+    pg.tenant_tx(tenant_id, move |tx| {
+        Box::pin(async move {
+            let rows = tx
+                .query_typed(sql::DTAKO_LAST, &[(&tenant_id, Type::UUID)])
+                .await?;
+            Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
+        })
+    })
+    .await
+}
+
+async fn list(pg: &mut PgClient, tenant_id: Uuid) -> Result<Vec<ListItem>, Error> {
+    let vehicles = new_vehicles(certificates(pg, tenant_id).await?, since());
+    Ok(with_dtako(vehicles, dtako_last(pg, tenant_id).await?))
+}
+
 #[derive(Debug, Clone, Copy, Deserialize)]
 pub struct MarkRequest {
     pub accepted: Option<bool>,
@@ -219,12 +287,12 @@ pub fn router() -> Router<AppState> {
 async fn list_handler(
     State(state): State<AppState>,
     Extension(TenantId(tenant_id)): Extension<TenantId>,
-) -> Result<Json<Vec<NewVehicle>>, StatusCode> {
+) -> Result<Json<Vec<ListItem>>, StatusCode> {
     let mut pg = state.pg.lock().await;
-    let certs = certificates(&mut pg, tenant_id)
+    list(&mut pg, tenant_id)
         .await
-        .map_err(|e| state.db_fail("maintenance new-vehicles list", &e))?;
-    Ok(Json(new_vehicles(certs, since())))
+        .map(Json)
+        .map_err(|e| state.db_fail("maintenance new-vehicles list", &e))
 }
 
 async fn mark_handler(
@@ -283,6 +351,31 @@ mod tests {
                 excluded_by: None,
             },
         }
+    }
+
+    #[test]
+    fn dtako_is_matched_by_the_plate() {
+        let vehicle = |no: &str| cert("c", no, None, None).vehicle;
+        let row = |name: &str, at: &str| (name.to_owned(), at.to_owned());
+        let newer = "2026-12-18T15:37:00+09:00";
+        let got = with_dtako(
+            vec![
+                vehicle("試験　１００　か　４７２１"),
+                vehicle("試験　８００　え　・１２４"),
+                vehicle("試験　３００　め　２９６８"),
+            ],
+            vec![
+                row("試験100か4721", newer),
+                // 同じ番号が 2 つ在れば新しい方
+                row("試験 100 か 4721", DTAKO_NO_DATA),
+                row("試験800え124", DTAKO_NO_DATA),
+            ],
+        );
+        let got: Vec<_> = got
+            .iter()
+            .map(|i| (i.dtako_registered, i.dtako_last_at.as_deref()))
+            .collect();
+        assert_eq!(got, [(true, Some(newer)), (true, None), (false, None)]);
     }
 
     #[test]

@@ -57,6 +57,7 @@ pub const TABLES: &[&str] = &[
     "maintenance_new_vehicles",
     "maintenance_new_vehicle_notify",
     "maintenance_new_vehicle_notify_targets",
+    "dtakologs",
 ];
 
 fn migrations_dir() -> std::path::PathBuf {

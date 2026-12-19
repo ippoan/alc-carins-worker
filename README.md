@@ -35,7 +35,7 @@
 
 | path | method | 内容 |
 |---|---|---|
-| `/api/maintenance/new-vehicles` | GET | 2026-10-01 以降に初めて登録された車両 (前の車検証が在る車両・登録年月日の無い車両は入らない) と、受付完了・除外の印 |
+| `/api/maintenance/new-vehicles` | GET | 2026-10-01 以降に初めて登録された車両 (前の車検証が在る車両・登録年月日の無い車両は入らない) と、受付完了・除外の印・デジタコの最終更新 (`dtakologs` を登録番号で突き合わせる) |
 | `/api/maintenance/new-vehicles/{car_id}` | PUT | `{accepted?, excluded?}` の印を付ける・外す (日時と人を残す。204) |
 | `/api/maintenance/new-vehicle-notify` | GET / PUT | LINE WORKS の通知先 (トークルームと個人。複数可。PUT は全部を置き換える。admin だけ、204) と選択肢 |
 
